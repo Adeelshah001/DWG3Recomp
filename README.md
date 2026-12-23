@@ -1,5 +1,5 @@
 > [!NOTE]
-> **AI usage disclosure:** This recompilation project was developed entirely using AI.
+> **AI usage disclosure:** This recompilation project was developed using AI.
 
 <p align="center">
   <img src="assets/logo.webp" alt="Dynasty Warriors: Gundam 3" width="700">
