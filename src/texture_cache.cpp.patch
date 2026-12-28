@@ -1,0 +1,270 @@
+--- a/src/graphics/pipeline/texture/cache.cpp
++++ b/src/graphics/pipeline/texture/cache.cpp
+@@ -10,7 +10,10 @@
+  */
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cstdint>
++#include <cstring>
++#include <mutex>
+ #include <utility>
+ 
+ #include <rex/assert.h>
+@@ -32,13 +35,13 @@
+     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+ 
+ REXCVAR_DEFINE_INT32(texture_cache_memory_limit_soft, 384, "GPU",
+-                     "Soft texture cache memory limit (MB)")
+-    .range(64, 4096)
++                     "Soft texture cache memory limit (MB; 0 = auto from VRAM)")
++    .range(0, 4096)
+     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+ 
+ REXCVAR_DEFINE_INT32(texture_cache_memory_limit_hard, 768, "GPU",
+-                     "Hard texture cache memory limit (MB)")
+-    .range(128, 8192)
++                     "Hard texture cache memory limit (MB; 0 = auto from VRAM)")
++    .range(0, 8192)
+     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+ 
+ REXCVAR_DEFINE_INT32(texture_cache_memory_limit_soft_lifetime, 30, "GPU",
+@@ -262,10 +265,16 @@
+   uint32_t limit_scaled_resolve_add_mb =
+       REXCVAR_GET(texture_cache_memory_limit_render_to_texture) *
+       (draw_resolution_scale_x() * draw_resolution_scale_y() - 1);
+-  uint32_t limit_soft_mb =
+-      REXCVAR_GET(texture_cache_memory_limit_soft) + limit_scaled_resolve_add_mb;
+-  uint32_t limit_hard_mb =
+-      REXCVAR_GET(texture_cache_memory_limit_hard) + limit_scaled_resolve_add_mb;
++  int32_t cvar_soft_mb = REXCVAR_GET(texture_cache_memory_limit_soft);
++  int32_t cvar_hard_mb = REXCVAR_GET(texture_cache_memory_limit_hard);
++  uint32_t base_soft_mb =
++      auto_memory_limit_soft_mb_ ? auto_memory_limit_soft_mb_
++                                 : (cvar_soft_mb > 0 ? uint32_t(cvar_soft_mb) : uint32_t(384));
++  uint32_t base_hard_mb =
++      auto_memory_limit_hard_mb_ ? auto_memory_limit_hard_mb_
++                                 : (cvar_hard_mb > 0 ? uint32_t(cvar_hard_mb) : uint32_t(768));
++  uint32_t limit_soft_mb = base_soft_mb + limit_scaled_resolve_add_mb;
++  uint32_t limit_hard_mb = base_hard_mb + limit_scaled_resolve_add_mb;
+   uint32_t limit_soft_lifetime = REXCVAR_GET(texture_cache_memory_limit_soft_lifetime) * 1000;
+   bool destroyed_any = false;
+   while (texture_used_first_ != nullptr) {
+@@ -420,6 +429,11 @@
+ 
+   Texture& texture = *pending_load.texture;
+   TextureKey texture_key = texture.key();
++  auto rollback_outdated = [&]() {
++    texture.MarkOutdated(global_critical_region_.Acquire(), pending_load.load_base,
++                         pending_load.load_mips);
++    texture_became_outdated_.store(true, std::memory_order_release);
++  };
+   if (texture_key.scaled_resolve) {
+     // Make sure all the scaled resolve memory is resident and accessible from
+     // the shader, including any possible padding that hasn't yet been touched
+@@ -427,24 +441,22 @@
+     // GPU won't be trying to access unmapped memory.
+     if (pending_load.load_base && !EnsureScaledResolveMemoryCommitted(
+                                       texture_key.base_page << 12, texture.GetGuestBaseSize(), 4)) {
++      rollback_outdated();
+       return false;
+     }
+     if (pending_load.load_mips && !EnsureScaledResolveMemoryCommitted(
+                                       texture_key.mip_page << 12, texture.GetGuestMipsSize(), 4)) {
++      rollback_outdated();
+       return false;
+     }
+   }
+ 
+   if (!LoadTextureDataFromResidentMemoryImpl(texture, pending_load.load_base,
+                                              pending_load.load_mips)) {
++    rollback_outdated();
+     return false;
+   }
+ 
+-  // Mark the ranges as uploaded and watch them. This is needed for scaled
+-  // resolves as well to detect when the CPU wants to reuse the memory for a
+-  // regular texture or a vertex buffer, and thus the scaled resolve version is
+-  // not up to date anymore.
+-  texture.MakeUpToDateAndWatch(global_critical_region_.Acquire());
+   texture.LogAction("Loaded");
+ 
+   return true;
+@@ -566,6 +578,15 @@
+   COUNT_profile_set("gpu/texture_cache/request_textures_pending_range_count",
+                     uint32_t(pending_shared_memory_ranges.size()));
+ 
++  if (!pending_texture_loads.empty()) {
++    auto global_lock = global_critical_region_.Acquire();
++    for (const PendingTextureLoad& pending_load : pending_texture_loads) {
++      if (pending_load.texture != nullptr) {
++        pending_load.texture->MakeUpToDateAndWatch(global_lock);
++      }
++    }
++  }
++
+   bool batched_shared_memory_request_succeeded = true;
+   std::vector<std::pair<uint32_t, uint32_t>> pending_shared_memory_range_pairs;
+   if (!pending_shared_memory_ranges.empty()) {
+@@ -577,14 +598,47 @@
+         pending_shared_memory_range_pairs.data(), pending_shared_memory_range_pairs.size());
+   }
+ 
++  auto handle_load_failure = [&](Texture* failed_texture) {
++    if (!failed_texture) {
++      return;
++    }
++    REXGPU_WARN("TextureCache::RequestTextures: failed to load texture at 0x{:08X}",
++                failed_texture->key().base_page << 12);
++    for (size_t bi = 0; bi < texture_bindings_.size(); ++bi) {
++      TextureBinding& b = texture_bindings_[bi];
++      const uint32_t bit = UINT32_C(1) << bi;
++      if (b.texture == failed_texture) {
++        b.texture = nullptr;
++        texture_bindings_in_sync_ &= ~bit;
++        bindings_changed |= bit;
++      }
++      if (b.texture_signed == failed_texture) {
++        b.texture_signed = nullptr;
++        texture_bindings_in_sync_ &= ~bit;
++        bindings_changed |= bit;
++      }
++    }
++  };
+   if (batched_shared_memory_request_succeeded) {
+     for (const PendingTextureLoad& pending_load : pending_texture_loads) {
+-      CommitPreparedTextureLoad(pending_load);
++      if (!CommitPreparedTextureLoad(pending_load)) {
++        handle_load_failure(pending_load.texture);
++      }
+     }
+   } else {
++    {
++      auto global_lock = global_critical_region_.Acquire();
++      for (const PendingTextureLoad& pending_load : pending_texture_loads) {
++        if (pending_load.texture != nullptr) {
++          pending_load.texture->MarkOutdated(global_lock, pending_load.load_base,
++                                             pending_load.load_mips);
++        }
++      }
++    }
++    texture_became_outdated_.store(true, std::memory_order_release);
+     for (const PendingTextureLoad& pending_load : pending_texture_loads) {
+-      if (pending_load.texture != nullptr) {
+-        LoadTextureData(*pending_load.texture);
++      if (pending_load.texture != nullptr && !LoadTextureData(*pending_load.texture)) {
++        handle_load_failure(pending_load.texture);
+       }
+     }
+   }
+@@ -702,6 +756,27 @@
+     mips_watch_handle_ = shared_memory.WatchMemoryRange(
+         key().mip_page << 12, GetGuestMipsSize(), TextureCache::WatchCallback, this, nullptr, 1);
+     outdated_mask_.fetch_and(~kOutdatedBitMips, std::memory_order_release);
++  }
++}
++
++void TextureCache::Texture::MarkOutdated(
++    const std::unique_lock<std::recursive_mutex>& global_lock, bool mark_base, bool mark_mips) {
++  SharedMemory& shared_memory = texture_cache().shared_memory();
++  if (mark_base && GetGuestBaseSize()) {
++    if (base_watch_handle_) {
++      shared_memory.UnwatchMemoryRange(base_watch_handle_);
++      base_watch_handle_ = nullptr;
++    }
++    base_outdated_ = true;
++    outdated_mask_.fetch_or(kOutdatedBitBase, std::memory_order_release);
++  }
++  if (mark_mips && GetGuestMipsSize()) {
++    if (mips_watch_handle_) {
++      shared_memory.UnwatchMemoryRange(mips_watch_handle_);
++      mips_watch_handle_ = nullptr;
++    }
++    mips_outdated_ = true;
++    outdated_mask_.fetch_or(kOutdatedBitMips, std::memory_order_release);
+   }
+ }
+ 
+@@ -888,11 +963,16 @@
+     return true;
+   }
+ 
++  texture.MakeUpToDateAndWatch(global_critical_region_.Acquire());
++
+   std::pair<uint32_t, uint32_t> pending_range_pairs[2];
+   for (size_t i = 0; i < pending_range_count; ++i) {
+     pending_range_pairs[i] = std::make_pair(pending_ranges[i].start, pending_ranges[i].length);
+   }
+   if (!shared_memory().RequestRanges(pending_range_pairs, pending_range_count)) {
++    texture.MarkOutdated(global_critical_region_.Acquire(), pending_load.load_base,
++                         pending_load.load_mips);
++    texture_became_outdated_.store(true, std::memory_order_release);
+     return false;
+   }
+ 
+@@ -914,12 +994,59 @@
+       if (REXCVAR_GET(gpu_allow_invalid_fetch_constants)) {
+         break;
+       }
+-      REXGPU_WARN(
+-          "Texture fetch constant ({:08X} {:08X} {:08X} {:08X} {:08X} {:08X}) "
+-          "has \"invalid\" type! This is incorrect behavior, but you can try "
+-          "bypassing this by launching Xenia with "
+-          "--gpu_allow_invalid_fetch_constants=true.",
+-          fetch.dword_0, fetch.dword_1, fetch.dword_2, fetch.dword_3, fetch.dword_4, fetch.dword_5);
++      {
++        struct InvalidFetchKey {
++          uint32_t dwords[6];
++          bool operator==(const InvalidFetchKey& other) const {
++            return std::memcmp(dwords, other.dwords, sizeof(dwords)) == 0;
++          }
++        };
++        static std::atomic<bool> warn_cap_reached{false};
++        if (warn_cap_reached.load(std::memory_order_relaxed)) {
++          return;
++        }
++        const InvalidFetchKey key{{fetch.dword_0, fetch.dword_1, fetch.dword_2, fetch.dword_3,
++                                   fetch.dword_4, fetch.dword_5}};
++        constexpr size_t kLocalWarnCacheSize = 8;
++        static thread_local InvalidFetchKey local_warned[kLocalWarnCacheSize];
++        static thread_local size_t local_warned_count = 0;
++        static thread_local size_t local_warned_next = 0;
++        for (size_t i = 0; i < local_warned_count; ++i) {
++          if (local_warned[i] == key) {
++            return;
++          }
++        }
++        static std::mutex warn_mutex;
++        static std::vector<InvalidFetchKey> warned_fetches;
++        bool should_warn = false;
++        {
++          std::lock_guard<std::mutex> lock(warn_mutex);
++          if (warned_fetches.size() >= 1024) {
++            warn_cap_reached.store(true, std::memory_order_relaxed);
++          } else if (std::find(warned_fetches.begin(), warned_fetches.end(), key) ==
++                     warned_fetches.end()) {
++            warned_fetches.push_back(key);
++            should_warn = true;
++            if (warned_fetches.size() >= 1024) {
++              warn_cap_reached.store(true, std::memory_order_relaxed);
++            }
++          }
++        }
++        local_warned[local_warned_next] = key;
++        local_warned_next = (local_warned_next + 1) % kLocalWarnCacheSize;
++        if (local_warned_count < kLocalWarnCacheSize) {
++          ++local_warned_count;
++        }
++        if (should_warn) {
++          REXGPU_WARN(
++              "Texture fetch constant ({:08X} {:08X} {:08X} {:08X} {:08X} {:08X}) "
++              "has \"invalid\" type! This is incorrect behavior, but you can try "
++              "bypassing this by launching Xenia with "
++              "--gpu_allow_invalid_fetch_constants=true.",
++              fetch.dword_0, fetch.dword_1, fetch.dword_2, fetch.dword_3, fetch.dword_4,
++              fetch.dword_5);
++        }
++      }
+       return;
+     default:
+       REXGPU_WARN(

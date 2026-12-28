@@ -1,0 +1,77 @@
+--- a/src/input/input_system.cpp
++++ b/src/input/input_system.cpp
+@@ -10,8 +10,10 @@
+  */
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cmath>
+ 
++#include <rex/chrono/clock.h>
+ #include <rex/dbg.h>
+ #include <rex/input/device_assignment.h>
+ #include <rex/input/flags.h>
+@@ -37,7 +39,19 @@
+ // flag and never reads this value.
+ constexpr uint32_t kSyntheticOrdinal = UINT32_MAX;
+ 
++// Throttle full driver enumeration between hotplug events. SDL device add/remove
++// flips g_devices_dirty immediately via MarkDevicesDirty(); other backends fall
++// back to a 500 ms periodic refresh.
++constexpr uint64_t kRefreshFallbackMs = 500;
++std::atomic<bool> g_devices_dirty{true};
++std::atomic<uint64_t> g_last_refresh_ms{0};
++std::atomic<const InputSystem*> g_last_refresh_owner{nullptr};
++
+ }  // namespace
++
++void MarkDevicesDirty() {
++  g_devices_dirty.store(true, std::memory_order_release);
++}
+ 
+ InputSystem::InputSystem(rex::ui::Window* window) : window_(window) {}
+ 
+@@ -52,10 +66,13 @@
+   devices_.clear();
+   device_owners_.clear();
+   drivers_.clear();
++  g_last_refresh_owner.store(nullptr, std::memory_order_release);
++  MarkDevicesDirty();
+ }
+ 
+ void InputSystem::AddDriver(std::unique_ptr<InputDriver> driver) {
+   drivers_.push_back(std::move(driver));
++  MarkDevicesDirty();
+ }
+ 
+ void InputSystem::AttachWindow(rex::ui::Window* window) {
+@@ -63,6 +80,7 @@
+   for (auto& driver : drivers_) {
+     driver->OnWindowAvailable(window);
+   }
++  MarkDevicesDirty();
+ }
+ 
+ void InputSystem::SetActiveCallback(std::function<bool()> callback) {
+@@ -76,9 +94,21 @@
+   if (assignment_) {
+     assignment_->OnDevicesChanged(devices_);
+   }
++  MarkDevicesDirty();
+ }
+ 
+ void InputSystem::RefreshDevices() {
++  const uint64_t now_ms = rex::chrono::Clock::QueryHostUptimeMillis();
++  const bool dirty = g_devices_dirty.exchange(false, std::memory_order_acq_rel);
++  const bool same_owner = g_last_refresh_owner.load(std::memory_order_acquire) == this;
++  const uint64_t last_ms = g_last_refresh_ms.load(std::memory_order_relaxed);
++  if (!dirty && same_owner && !devices_.empty() && now_ms >= last_ms &&
++      (now_ms - last_ms) < kRefreshFallbackMs) {
++    return;
++  }
++  g_last_refresh_owner.store(this, std::memory_order_release);
++  g_last_refresh_ms.store(now_ms, std::memory_order_relaxed);
++
+   std::vector<DeviceInfo> seen;
+   std::vector<InputDriver*> owners;
+   std::vector<DeviceInfo> enumerated;

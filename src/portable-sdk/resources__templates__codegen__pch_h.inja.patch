@@ -1,0 +1,60 @@
+--- a/resources/templates/codegen/pch_h.inja
++++ b/resources/templates/codegen/pch_h.inja
+@@ -60,6 +60,13 @@
+ #define DECLARE_REX_FUNC(name) \
+   REX_EXTERN(name);            \
+   REX_EXTERN(__imp__##name)
++#endif
++
++#ifndef DEFINE_REX_FUNC_DIRECT
++// Strong, inlineable definition for non-hooked guest functions so -flto=thin
++// can inline small leaf helpers across TUs. Hooked functions use DEFINE_REX_FUNC.
++#define DEFINE_REX_FUNC_DIRECT(name) \
++  extern "C" void name([[maybe_unused]] PPCContext& __restrict ctx, uint8_t* base)
+ #endif
+ 
+ #ifndef DEFINE_REX_FUNC
+@@ -144,6 +151,18 @@
+ #define REX_STORE_U32(x, y) (*(volatile u32*)(base + (u32)(x) + REX_PHYS_HOST_OFFSET(x)) = __builtin_bswap32(y))
+ #define REX_STORE_U64(x, y) (*(volatile u64*)(base + (u32)(x) + REX_PHYS_HOST_OFFSET(x)) = __builtin_bswap64(y))
+ 
++// Fast-path for thread-private guest stack (r1 in [0x70000000, 0x7EFFFFFF]):
++// never >= 0xE0000000 (no physical offset) and never cross-thread shared (no volatile).
++#define REX_STK_LOAD_U8(x)  (*(u8*)(base + (u32)(x)))
++#define REX_STK_LOAD_U16(x) __builtin_bswap16(*(u16*)(base + (u32)(x)))
++#define REX_STK_LOAD_U32(x) __builtin_bswap32(*(u32*)(base + (u32)(x)))
++#define REX_STK_LOAD_U64(x) __builtin_bswap64(*(u64*)(base + (u32)(x)))
++
++#define REX_STK_STORE_U8(x, y)  (*(u8*)(base + (u32)(x)) = (y))
++#define REX_STK_STORE_U16(x, y) (*(u16*)(base + (u32)(x)) = __builtin_bswap16(y))
++#define REX_STK_STORE_U32(x, y) (*(u32*)(base + (u32)(x)) = __builtin_bswap32(y))
++#define REX_STK_STORE_U64(x, y) (*(u64*)(base + (u32)(x)) = __builtin_bswap64(y))
++
+ #define REX_MEMORY_SIZE 0x100000000ull
+ 
+ //=============================================================================
+@@ -266,18 +285,20 @@
+ // Setjmp/Longjmp
+ //=============================================================================
+ 
+-inline std::unordered_map<u32, jmp_buf>& get_jmp_buf_map() {
+-  static thread_local std::unordered_map<u32, jmp_buf> map;
++struct alignas(jmp_buf) RexJumpBuffer { jmp_buf value; };
++
++inline std::unordered_map<u32, RexJumpBuffer>& get_jmp_buf_map() {
++  static thread_local std::unordered_map<u32, RexJumpBuffer> map;
+   return map;
+ }
+ 
+-#define ppc_setjmp(guest_buf_addr) (setjmp(::get_jmp_buf_map()[(guest_buf_addr)]))
++#define ppc_setjmp(guest_buf_addr) (setjmp(::get_jmp_buf_map()[(guest_buf_addr)].value))
+ 
+ [[noreturn]] inline void ppc_longjmp(u32 guest_buf_addr, int val) {
+   auto& map = get_jmp_buf_map();
+   auto it = map.find(guest_buf_addr);
+   if (it != map.end()) {
+-    longjmp(it->second, val);
++    longjmp(it->second.value, val);
+   }
+   std::abort();
+ }

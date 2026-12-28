@@ -1,0 +1,33 @@
+--- a/src/graphics/pipeline/shader/dxbc_translator_om.cpp
++++ b/src/graphics/pipeline/shader/dxbc_translator_om.cpp
+@@ -1563,6 +1563,30 @@
+       }
+       a_.OpEndIf();
+     }
++    // Clamp 7e3 (k_2_10_10_10_FLOAT) RTVs to Xbox 360 range [0, 31.875] RGB and
++    // [0, 1] A, flushing NaN to 0 via SM5.1 IEEE min/max.
++    a_.OpAnd(dxbc::Dest::R(gamma_temp, 0b0001), LoadFlagsSystemConstant(),
++             dxbc::Src::LU(kSysFlag_RTVClamp7e3Color0 << i));
++    a_.OpIf(true, dxbc::Src::R(gamma_temp, dxbc::Src::kXXXX));
++    a_.OpMax(dxbc::Dest::R(system_temp_color, 0b0111), dxbc::Src::R(system_temp_color),
++             dxbc::Src::LF(0.0f));
++    a_.OpMin(dxbc::Dest::R(system_temp_color, 0b0111), dxbc::Src::R(system_temp_color),
++             dxbc::Src::LF(31.875f));
++    a_.OpMov(dxbc::Dest::R(system_temp_color, 0b1000), dxbc::Src::R(system_temp_color), true);
++    a_.OpEndIf();
++    // Sanitize FP16 RTVs: flush NaN to 0 before clamping +-Inf to [-65504, 65504].
++    a_.OpAnd(dxbc::Dest::R(gamma_temp, 0b0001), LoadFlagsSystemConstant(),
++             dxbc::Src::LU(kSysFlag_RTVSanitizeFloat16Color0 << i));
++    a_.OpIf(true, dxbc::Src::R(gamma_temp, dxbc::Src::kXXXX));
++    a_.OpEq(dxbc::Dest::R(gamma_temp), dxbc::Src::R(system_temp_color),
++            dxbc::Src::R(system_temp_color));
++    a_.OpAnd(dxbc::Dest::R(system_temp_color), dxbc::Src::R(system_temp_color),
++             dxbc::Src::R(gamma_temp));
++    a_.OpMax(dxbc::Dest::R(system_temp_color), dxbc::Src::R(system_temp_color),
++             dxbc::Src::LF(-65504.0f));
++    a_.OpMin(dxbc::Dest::R(system_temp_color), dxbc::Src::R(system_temp_color),
++             dxbc::Src::LF(65504.0f));
++    a_.OpEndIf();
+     // Copy the color from a readable temp register to an output register.
+     a_.OpMov(dxbc::Dest::O(i), dxbc::Src::R(system_temp_color));
+   }

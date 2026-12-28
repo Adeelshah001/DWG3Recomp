@@ -1,0 +1,111 @@
+--- a/src/ui/window_sdl.cpp
++++ b/src/ui/window_sdl.cpp
+@@ -12,6 +12,10 @@
+  */
+ 
+ #include <rex/ui/window_sdl.h>
++#include "window_controls.h"
++#include "window_title.h"
++extern "C" { __declspec(dllexport) std::atomic<uint32_t> Dwg2PauseRequested{0}; }
++extern "C" __declspec(dllexport) void Dwg2PausePoint() { dwg2::pause::Point(); }
+ 
+ #include <algorithm>
+ #include <cmath>
+@@ -144,7 +148,7 @@
+   int initial_width = int(SizeToPhysical(GetDesiredLogicalWidth()));
+   int initial_height = int(SizeToPhysical(GetDesiredLogicalHeight()));
+ #endif
+-  sdl_window_ = SDL_CreateWindow(GetTitle().c_str(), initial_width, initial_height, flags);
++  sdl_window_ = SDL_CreateWindow(dwg2::window_title::Text, initial_width, initial_height, flags);
+   if (!sdl_window_) {
+     REXLOG_ERROR("SDL_CreateWindow failed: {}", SDL_GetError());
+     return false;
+@@ -170,6 +174,10 @@
+     }
+   }
+ 
++#if REX_PLATFORM_WIN32
++  // Install before fullscreen/show so settings.ini [video] fullscreen applies during OpenImpl.
++  dwg2::controls::Install(this, sdl_window_);
++#endif
+   if (IsFullscreen()) {
+     // Borderless desktop fullscreen (a NULL display mode is SDL3's default).
+     SDL_SetWindowFullscreen(sdl_window_, true);
+@@ -184,6 +192,9 @@
+   ApplyTextInputActiveNow();
+   ApplyCursorVisibilityNow();
+   SDL_ShowWindow(sdl_window_);
++  if (IsFullscreen() && !(SDL_GetWindowFlags(sdl_window_) & SDL_WINDOW_FULLSCREEN)) {
++    SDL_SetWindowFullscreen(sdl_window_, true);
++  }
+ 
+   // Actualize state for the common Window code. Listener dispatch is handled
+   // by Window::Open after OpenImpl returns; these only record initial state.
+@@ -206,6 +217,10 @@
+ }
+ 
+ void WindowSDL::PerformClose() {
++#if REX_PLATFORM_WIN32
++  // Release cooperative callers before listeners join guest/audio threads.
++  dwg2::pause::Shutdown(rex::chrono::Clock::QueryHostTickCount());
++#endif
+   WindowDestructionReceiver destruction_receiver(this);
+   OnBeforeClose(destruction_receiver);
+   if (destruction_receiver.IsWindowDestroyed()) {
+@@ -295,6 +310,9 @@
+   if (!sdl_window_) {
+     return;
+   }
++#if REX_PLATFORM_WIN32
++  dwg2::controls::Sync(this);
++#endif
+   SDL_SetWindowFullscreen(sdl_window_, IsFullscreen());
+ }
+ 
+@@ -302,7 +320,7 @@
+   if (!sdl_window_) {
+     return;
+   }
+-  SDL_SetWindowTitle(sdl_window_, GetTitle().c_str());
++  SDL_SetWindowTitle(sdl_window_, dwg2::window_title::Text);
+ }
+ 
+ void WindowSDL::ApplyNewMouseCapture() {
+@@ -431,12 +449,23 @@
+   SDL_Event event{};
+   event.type = sdl_app_context().paint_event_type();
+   event.user.windowID = sdl_window_id_;
+-  SDL_PushEvent(&event);
++  if (!SDL_PushEvent(&event)) {
++    paint_pending_.store(false, std::memory_order_release);
++  }
++}
++
++bool WindowSDL::RequestForcedPaintFromUIThread() {
++  // Keep a forced request even when it joins an already queued paint event.
++  force_paint_pending_ = true;
++  RequestPaint();
++  return paint_pending_.load(std::memory_order_acquire);
+ }
+ 
+ void WindowSDL::HandlePaintEvent() {
++  const bool force_paint = force_paint_pending_;
++  force_paint_pending_ = false;
+   paint_pending_.store(false, std::memory_order_release);
+-  OnPaint();
++  OnPaint(force_paint);
+ }
+ 
+ void WindowSDL::HandleWindowEvent(SDL_Event& event) {
+@@ -474,9 +503,11 @@
+       break;
+     }
+     case SDL_EVENT_WINDOW_FOCUS_GAINED:
++      REXLOG_INFO("DWG2 audio trace: game window focus gained");
+       OnFocusUpdate(true, destruction_receiver);
+       break;
+     case SDL_EVENT_WINDOW_FOCUS_LOST:
++      REXLOG_INFO("DWG2 audio trace: game window focus lost");
+       OnFocusUpdate(false, destruction_receiver);
+       break;
+     case SDL_EVENT_WINDOW_EXPOSED:

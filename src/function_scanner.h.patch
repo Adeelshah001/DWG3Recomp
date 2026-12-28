@@ -1,0 +1,28 @@
+--- a/include/rex/codegen/function_scanner.h
++++ b/include/rex/codegen/function_scanner.h
+@@ -256,7 +256,8 @@
+ BlockDiscoveryResult discoverBlocks(
+     DecodedBinary& decoded, uint32_t entryPoint, const CodeRegion& containingRegion,
+     const std::unordered_set<uint32_t>& knownFunctions, uint32_t pdataSize = 0,
+-    const std::unordered_map<uint32_t, JumpTable>* manualSwitchTables = nullptr);
++    const std::unordered_map<uint32_t, JumpTable>* manualSwitchTables = nullptr,
++    const std::vector<CodeRegion>* allRegions = nullptr);
+ 
+ //=============================================================================
+ // Jump Table Detection
+@@ -274,10 +275,14 @@
+  * @param decoded The decoded binary
+  * @param bctrAddr Address of the bctr instruction
+  * @param containingRegion Code region for validation
++ * @param allRegions Optional list of all code regions. A target inside ANY code region is
++ * valid: single zero words between adjacent functions split code regions (phase_scan),
++ * so dispatch tables routinely span those padding boundaries.
+  * @return JumpTable if detected, empty optional otherwise
+  */
+ std::optional<JumpTable> detectJumpTable(DecodedBinary& decoded, uint32_t bctrAddr,
+                                          const CodeRegion& containingRegion, uint32_t funcStart,
+-                                         uint32_t funcEnd);
++                                         uint32_t funcEnd,
++                                         const std::vector<CodeRegion>* allRegions = nullptr);
+ 
+ }  // namespace rex::codegen

@@ -1,0 +1,31 @@
+--- a/include/rex/graphics/shared_memory.h
++++ b/include/rex/graphics/shared_memory.h
+@@ -10,6 +10,7 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <atomic>
+ #include <cstdint>
+ #include <mutex>
+ #include <utility>
+@@ -79,6 +80,12 @@
+   bool RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, size_t count);
+   bool RequestRange(uint32_t start, uint32_t length);
+ 
++  // Monotonically incremented whenever previously valid shared-memory pages are
++  // invalidated by CPU writes or full page-state resets.
++  uint64_t invalidation_generation() const {
++    return invalidation_generation_.load(std::memory_order_acquire);
++  }
++
+   // Marks the range and, if not exact_range, potentially its surroundings
+   // (to up to the first GPU-written page, as an access violation exception
+   // count optimization) as modified by the CPU, also invalidating GPU-written
+@@ -165,6 +172,7 @@
+   // locked when checking or updating validity of pages/ranges and when firing
+   // watches.
+   rex::thread::global_critical_region global_critical_region_;
++  std::atomic<uint64_t> invalidation_generation_{1};
+ 
+   // ***************************************************************************
+   // Things below should be fully protected by global_critical_region.

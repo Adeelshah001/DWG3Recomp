@@ -1,0 +1,142 @@
+--- a/src/input/mnk/mnk_input_driver.cpp
++++ b/src/input/mnk/mnk_input_driver.cpp
+@@ -8,6 +8,7 @@
+  * @license     BSD 3-Clause License
+  *              See LICENSE file in the project root for full license text.
+  */
++#include "input_host.h"
+ #include <rex/input/mnk/mnk_input_driver.h>
+ 
+ #include <rex/cvar.h>
+@@ -262,7 +263,7 @@
+   // Mouse look is opt in. Without this gate, keyboard input alone would hide
+   // and lock the cursor, breaking the ImGui overlays.
+   QueueMouseCaptureUpdate(IsEnabled() && REXCVAR_GET(mnk_mouse) && IsMouseLookActive() &&
+-                          has_focus_ && is_active());
++                          has_focus_ && is_active() && !dwg2::recomp_menu::IsOpen());
+ 
+   if (!is_active() || !has_focus_) {
+     if (out_state) {
+@@ -273,92 +274,28 @@
+   }
+ 
+   std::lock_guard lock(state_mutex_);
+-
+-  uint16_t buttons = 0;
+-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_a)))
+-    buttons |= X_INPUT_GAMEPAD_A;
+-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_b)))
+-    buttons |= X_INPUT_GAMEPAD_B;
+-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_x)))
+-    buttons |= X_INPUT_GAMEPAD_X;
+-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_y)))
+-    buttons |= X_INPUT_GAMEPAD_Y;
+-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_left_shoulder)))
+-    buttons |= X_INPUT_GAMEPAD_LEFT_SHOULDER;
+-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_right_shoulder)))
+-    buttons |= X_INPUT_GAMEPAD_RIGHT_SHOULDER;
+-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_lstick_press)))
+-    buttons |= X_INPUT_GAMEPAD_LEFT_THUMB;
+-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_rstick_press)))
+-    buttons |= X_INPUT_GAMEPAD_RIGHT_THUMB;
+-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_back)))
+-    buttons |= X_INPUT_GAMEPAD_BACK;
+-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_start)))
+-    buttons |= X_INPUT_GAMEPAD_START;
+-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_guide)))
+-    buttons |= X_INPUT_GAMEPAD_GUIDE;
+-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_dpad_up)))
+-    buttons |= X_INPUT_GAMEPAD_DPAD_UP;
+-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_dpad_down)))
+-    buttons |= X_INPUT_GAMEPAD_DPAD_DOWN;
+-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_dpad_left)))
+-    buttons |= X_INPUT_GAMEPAD_DPAD_LEFT;
+-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_dpad_right)))
+-    buttons |= X_INPUT_GAMEPAD_DPAD_RIGHT;
+-
+-  uint8_t lt = IsBindPressed(key_down_, REXCVAR_GET(keybind_left_trigger)) ? 0xFF : 0;
+-  uint8_t rt = IsBindPressed(key_down_, REXCVAR_GET(keybind_right_trigger)) ? 0xFF : 0;
+-
+-  int32_t lx = 0;
+-  int32_t ly = 0;
+-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_lstick_left)))
+-    lx -= INT16_MAX;
+-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_lstick_right)))
+-    lx += INT16_MAX;
+-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_lstick_up)))
+-    ly += INT16_MAX;
+-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_lstick_down)))
+-    ly -= INT16_MAX;
+-
+-  int32_t rx = 0;
+-  int32_t ry = 0;
+-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_rstick_left)))
+-    rx -= INT16_MAX;
+-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_rstick_right)))
+-    rx += INT16_MAX;
+-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_rstick_up)))
+-    ry += INT16_MAX;
+-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_rstick_down)))
+-    ry -= INT16_MAX;
+-
+-  if (REXCVAR_GET(mnk_mouse) && IsMouseLookActive()) {
+-    double sensitivity = REXCVAR_GET(mnk_sensitivity);
+-    constexpr double kBaseScale = 200.0;
+-    rx += static_cast<int32_t>(double(mouse_dx_) * sensitivity * kBaseScale);
+-    ry += static_cast<int32_t>(double(-mouse_dy_) * sensitivity * kBaseScale);
+-  }
+-  // Drained unconditionally: deltas keep accumulating in OnMouseMove while the
+-  // mouse is off, and toggling it on would otherwise dump the whole backlog
+-  // into one frame as a camera snap.
++  ++packet_number_;
++  if (out_state) {
++    out_state->packet_number = packet_number_;
++    dwg2::input::Keyboard(
++        key_down_, out_state->gamepad,
++        attached_window_ ? static_cast<HWND>(attached_window_->GetNativeWindowHandle()) : nullptr);
++    if (!dwg2::recomp_menu::IsOpen() && REXCVAR_GET(mnk_mouse) && IsMouseLookActive()) {
++      double sensitivity = REXCVAR_GET(mnk_sensitivity);
++      constexpr double kBaseScale = 200.0;
++      auto clamp16 = [](int32_t v) -> int16_t {
++        return static_cast<int16_t>(std::clamp(v, (int32_t)INT16_MIN, (int32_t)INT16_MAX));
++      };
++      int32_t rx = int32_t(out_state->gamepad.thumb_rx) +
++                   static_cast<int32_t>(double(mouse_dx_) * sensitivity * kBaseScale);
++      int32_t ry = int32_t(out_state->gamepad.thumb_ry) +
++                   static_cast<int32_t>(double(-mouse_dy_) * sensitivity * kBaseScale);
++      out_state->gamepad.thumb_rx = clamp16(rx);
++      out_state->gamepad.thumb_ry = clamp16(ry);
++    }
++  }
+   mouse_dx_ = 0.0f;
+   mouse_dy_ = 0.0f;
+-
+-  auto clamp16 = [](int32_t v) -> int16_t {
+-    return static_cast<int16_t>(std::clamp(v, (int32_t)INT16_MIN, (int32_t)INT16_MAX));
+-  };
+-
+-  packet_number_++;
+-
+-  if (out_state) {
+-    out_state->packet_number = packet_number_;
+-    out_state->gamepad.buttons = buttons;
+-    out_state->gamepad.left_trigger = lt;
+-    out_state->gamepad.right_trigger = rt;
+-    out_state->gamepad.thumb_lx = clamp16(lx);
+-    out_state->gamepad.thumb_ly = clamp16(ly);
+-    out_state->gamepad.thumb_rx = clamp16(rx);
+-    out_state->gamepad.thumb_ry = clamp16(ry);
+-  }
+   return X_ERROR_SUCCESS;
+ }
+ 
+@@ -373,6 +310,9 @@
+                                             X_INPUT_KEYSTROKE* out_keystroke) {
+   if (!IsEnabled() || id != kMnkDevice) {
+     return X_ERROR_DEVICE_NOT_CONNECTED;
++  }
++  if (dwg2::recomp_menu::IsOpen()) {
++    return X_ERROR_EMPTY;
+   }
+   std::lock_guard lock(state_mutex_);
+   if (keystroke_queue_.empty()) {

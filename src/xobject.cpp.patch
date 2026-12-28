@@ -1,0 +1,106 @@
+--- a/src/system/xobject.cpp
++++ b/src/system/xobject.cpp
+@@ -9,6 +9,7 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <array>
+ #include <vector>
+ 
+ #include <rex/chrono/clock.h>
+@@ -262,7 +263,14 @@
+ X_STATUS XObject::WaitMultiple(uint32_t count, XObject** objects, uint32_t wait_type,
+                                uint32_t wait_reason, uint32_t processor_mode, uint32_t alertable,
+                                uint64_t* opt_timeout) {
+-  std::vector<rex::thread::WaitHandle*> wait_handles(count);
++  constexpr uint32_t kStackCap = 64;
++  std::array<rex::thread::WaitHandle*, kStackCap> stack_handles;
++  std::vector<rex::thread::WaitHandle*> heap_handles;
++  rex::thread::WaitHandle** wait_handles = stack_handles.data();
++  if (count > kStackCap) {
++    heap_handles.resize(count);
++    wait_handles = heap_handles.data();
++  }
+   for (size_t i = 0; i < count; ++i) {
+     wait_handles[i] = objects[i]->GetWaitHandle();
+     assert_not_null(wait_handles[i]);
+@@ -275,7 +283,7 @@
+   XThread::CheckTitleTermination();
+   if (wait_type) {
+     auto result =
+-        rex::thread::WaitAny(std::move(wait_handles), alertable ? true : false, timeout_ms);
++        rex::thread::WaitAny(wait_handles, count, alertable ? true : false, timeout_ms);
+     XThread::CheckTitleTermination();
+     switch (result.first) {
+       case rex::thread::WaitResult::kSuccess:
+@@ -296,7 +304,7 @@
+     }
+   } else {
+     auto result =
+-        rex::thread::WaitAll(std::move(wait_handles), alertable ? true : false, timeout_ms);
++        rex::thread::WaitAll(wait_handles, count, alertable ? true : false, timeout_ms);
+     XThread::CheckTitleTermination();
+     switch (result) {
+       case rex::thread::WaitResult::kSuccess:
+@@ -347,6 +355,16 @@
+   return memory()->TranslateVirtual(guest_object_ptr_);
+ }
+ 
++namespace {
++// Publish wait_list_blink before release-storing kXObjSignature to wait_list_flink
++// so GetNativeObject can fast-path initialized headers without locking up front.
++inline void StashHandleOrdered(X_DISPATCH_HEADER* header, uint32_t handle) {
++  header->wait_list_blink = handle;
++  __atomic_store_n(&header->wait_list_flink.value,
++                   rex::byte_swap(static_cast<uint32_t>(kXObjSignature)), __ATOMIC_RELEASE);
++}
++}  // namespace
++
+ void XObject::SetNativePointer(uint32_t native_ptr, bool uninitialized) {
+   auto global_lock = rex::thread::global_critical_region::AcquireDirect();
+ 
+@@ -362,7 +380,7 @@
+ 
+   // Stash pointer in struct.
+   // FIXME: This assumes the object has a dispatch header (some don't!)
+-  StashHandle(header, handle());
++  StashHandleOrdered(header, handle());
+ 
+   guest_object_ptr_ = native_ptr;
+ }
+@@ -370,6 +388,17 @@
+ object_ref<XObject> XObject::GetNativeObject(KernelState* kernel_state, void* native_ptr,
+                                              int32_t as_type) {
+   assert_not_null(native_ptr);
++
++  auto header = reinterpret_cast<X_DISPATCH_HEADER*>(native_ptr);
++
++  // Fast path: already initialized — avoid acquiring global_critical_region_ up front
++  // (contended with GPU SharedMemory); ObjectTable::LookupObject handles table locking.
++  const uint32_t flink =
++      rex::byte_swap(__atomic_load_n(&header->wait_list_flink.value, __ATOMIC_ACQUIRE));
++  if (flink == kXObjSignature) {
++    uint32_t handle = header->wait_list_blink;
++    return kernel_state->object_table()->LookupObject<XObject>(handle);
++  }
+ 
+   // Unfortunately the XDK seems to inline some KeInitialize calls, meaning
+   // we never see it and just randomly start getting passed events/timers/etc.
+@@ -381,8 +410,6 @@
+   // wait_list_blink will hold a handle to our object.
+ 
+   auto global_lock = rex::thread::global_critical_region::AcquireDirect();
+-
+-  auto header = reinterpret_cast<X_DISPATCH_HEADER*>(native_ptr);
+ 
+   if (as_type == -1) {
+     as_type = header->type;
+@@ -442,7 +469,7 @@
+ 
+     // Stash pointer in struct.
+     // FIXME: This assumes the object contains a dispatch header (some don't!)
+-    StashHandle(header, object->handle());
++    StashHandleOrdered(header, object->handle());
+ 
+     return object_ref<XObject>(object);
+   }

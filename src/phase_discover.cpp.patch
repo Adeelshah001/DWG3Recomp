@@ -1,0 +1,11 @@
+--- a/src/codegen/phase_discover.cpp
++++ b/src/codegen/phase_discover.cpp
+@@ -96,7 +96,7 @@
+ 
+   // Pass pdataSize so forward branches within function extent are correctly identified
+   auto result = discoverBlocks(decoded, funcAddr, *region, knownFunctions, pdataSize,
+-                               &ctx.Config().switchTables);
++                               &ctx.Config().switchTables, &ctx.scan.codeRegions);
+ 
+   if (result.blocks.empty()) {
+     REXCODEGEN_WARN("Analyze: no blocks found for function 0x{:08X}", funcAddr);

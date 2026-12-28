@@ -1,0 +1,17 @@
+--- a/src/codegen/builders/control_flow.cpp
++++ b/src/codegen/builders/control_flow.cpp
+@@ -168,7 +168,13 @@
+     }
+ 
+     ctx.println("\tdefault:");
+-    ctx.println("\t\t__builtin_trap(); // Switch case out of range");
++    // A named fatal instead of __builtin_trap (0xC000001D with no context): the
++    // dispatch index is a runtime value, so emit a fmt placeholder the guest
++    // code resolves at run time ({{ }} escapes survive ctx.println's formatting).
++    ctx.println(
++        "\t\tREX_FATAL(\"bctr table dispatch out of range at 0x{:08X} idx={{:08X}}\", {}.u32);",
++        ctx.base, ctx.r(jt->indexRegister));
++    ctx.println("\t\treturn;");
+     ctx.println("\t}}");
+ 
+     ctx.reset_switch_table();

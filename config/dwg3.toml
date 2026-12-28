@@ -1,0 +1,134 @@
+# DWG3 (USA retail) codegen configuration.
+# Original USA release only. Function-boundary metadata; no game content.
+project_name = "dwg3"
+file_path = "input/default.xex"
+out_directory_path = "generated"
+generate_exception_handlers = true
+skip_lr = false
+cr_as_local = true
+ctr_as_local = true
+xer_as_local = true
+reserved_as_local = true
+non_argument_as_local = true
+non_volatile_as_local = true
+
+[functions]
+# Split points for dynamically dispatched thunks that codegen discovery
+# swallowed into a preceding function (same fix class as DWG2Recomp's
+# config/dwg2.toml). Sizes from build/analyze-crash3c.py (bytes to the first
+# blr/bctr terminator, data-section-referenced targets only), except
+# 821930F0 which ends at the next registered head 82193128. Crash-driven:
+# add entries as FATAL addresses appear (MEMORY.md "Known split points").
+# Overlapping heads (shared tails) are mid-function table entries; each is
+# compiled as its own host function.
+"82173C90" = { size = 64 }
+"821755B0" = { size = 64 }
+"82176A98" = { size = 64 }
+"821776A0" = { size = 52 }
+"82177778" = { size = 52 }
+"82177808" = { size = 64 }
+"8218EE30" = { size = 56 }
+"821930A8" = { size = 24 }
+"821930C0" = { size = 24 }
+"821930D8" = { size = 24 }
+"821930F0" = { size = 56 }
+"821950E8" = { size = 24 }
+"82195100" = { size = 24 }
+"8225FC88" = { size = 24 }
+"8226F208" = { size = 16 }
+"82430AD8" = { size = 24 }
+"824B7B78" = { size = 32 }
+"824B7B98" = { size = 32 }
+"824B7BB8" = { size = 32 }
+"824B7BD8" = { size = 32 }
+"824B7BF8" = { size = 32 }
+"824B7C18" = { size = 32 }
+"824B7C38" = { size = 32 }
+"824B7C58" = { size = 32 }
+"824B7C78" = { size = 32 }
+"824B7C98" = { size = 32 }
+# Second batch: blr-terminated stubs found after analyzer learned to scan for
+# blr (4E800020) as well as bctr (4E800420). Includes 8226F218 (the crash
+# after run 009).
+"8215FC64" = { size = 56, share_registers = true }
+"8215FC7C" = { size = 32 , parent = 0x8215FC64, share_registers = true }
+"82166688" = { size = 20 }
+"82177848" = { size = 32 }
+"82193810" = { size = 52 }
+"8220E8A4" = { size = 36 }
+"8224E100" = { size = 20 }
+"8226F218" = { size = 32 }
+"82343508" = { size = 40 }
+"823E9D78" = { size = 28 }
+"823FA9A4" = { size = 80, share_registers = true }
+"8240295C" = { size = 12 }
+"824194B0" = { size = 52 }
+"824194BC" = { size = 40 , parent = 0x824194B0 }
+"82425430" = { size = 68, share_registers = true }
+"82425440" = { size = 52 , parent = 0x82425430 }
+"82434FF0" = { size = 52 }
+"824352E4" = { size = 72, share_registers = true }
+"8243E984" = { size = 60, share_registers = true }
+"8243E9A0" = { size = 32 , parent = 0x8243E984 }
+"82441268" = { size = 60, share_registers = true }
+"82474AFC" = { size = 56, share_registers = true }
+"82477F18" = { size = 68, share_registers = true }
+"82478970" = { size = 48, share_registers = true }
+"82478988" = { size = 24 , parent = 0x82478970 }
+"8247BCB4" = { size = 36, share_registers = true }
+"8247BDB0" = { size = 80, share_registers = true }
+"8247BDBC" = { size = 68 , parent = 0x8247BDB0, share_registers = true }
+"8247BDCC" = { size = 52 , parent = 0x8247BDBC }
+"8247BF8C" = { size = 96, share_registers = true }
+"8247C084" = { size = 44, share_registers = true }
+"8247C08C" = { size = 36 , parent = 0x8247C084 }
+"8247C098" = { size = 24 , parent = 0x8247C08C }
+"8247E630" = { size = 60, share_registers = true }
+"8247E884" = { size = 76, share_registers = true }
+"82483A90" = { size = 56, share_registers = true }
+"82483A9C" = { size = 44 , parent = 0x82483A90 }
+"824ADE00" = { size = 96, share_registers = true }
+"824ADE04" = { size = 92 , parent = 0x824ADE00, share_registers = true }
+"824AE170" = { size = 52, share_registers = true }
+"824AE214" = { size = 76, share_registers = true }
+"824AE224" = { size = 60 , parent = 0x824AE214 }
+"824AE47C" = { size = 56, share_registers = true }
+"824AE724" = { size = 68, share_registers = true }
+"824AE734" = { size = 52 , parent = 0x824AE724 }
+"824AEC7C" = { size = 52, share_registers = true }
+"824AF1DC" = { size = 52, share_registers = true }
+"824AF1EC" = { size = 36 , parent = 0x824AF1DC }
+"824AF394" = { size = 68, share_registers = true }
+"824AF3A4" = { size = 52 , parent = 0x824AF394 }
+"824AF634" = { size = 60, share_registers = true }
+"824C8CEC" = { size = 60, share_registers = true }
+"824C8D08" = { size = 32 , parent = 0x824C8CEC }
+# Third batch: crash-driven. 82429AF0 is an 8-byte thunk (addi r3,r3,-4; b)
+# mid-function of discovery's sub_82429AD0 (AD0..AF8); same shape as sibling
+# 8-byte thunks discovery registers on its own (sub_82429A10/A18/A48/B10).
+"82429AF0" = { size = 8 }
+# 82143000: 16-byte guard fn (cbranch/li r3,0/blr at +12) swallowed before
+# discovery's sub_82143010; returns 0 or pointer 0x82142CD0/D30 (string
+# resource getter). Head word 2F040001 not lis-like -> analyzer skipped it.
+"82143000" = { size = 16 }
+# Run 026 FATAL: 0x821B6328 called via .rdata vtable slot 0x820DC234,
+# swallowed into sub_821B6318 (44B, no graph node). Real head: bctr at -4,
+# 28B stub to the blr at 0x821B6340, ends at registered head sub_821B6344.
+# Head word 2B050000 not lis-like -> analyzer skipped it (same as 82143000).
+"821B6328" = { size = 28 }
+# Register-sharing overrides required by non_volatile_as_local / non_argument_as_local / cr_as_local:
+# - CRT __chkstk takes stack probe size in r12; setjmp/longjmp use mfcr/mtcr & caller non-volatiles.
+#   (Full callers of src/main.cpp hooks stay localized; builders/context.cpp syncs exact hook regs.)
+"82475DE4" = { share_registers = true }
+"8258CF60" = { share_registers = true }
+"8258D280" = { share_registers = true }
+# - Leaf VMX128 codec helpers share v32..v127 / v64..v72 constant vectors across calls (0 __save/__rest).
+"82599498" = { share_registers = true }
+"825997E0" = { share_registers = true }
+"825704B0" = { share_registers = true }
+"82570AE8" = { share_registers = true }
+"825B4828" = { share_registers = true }
+"825B4BD0" = { share_registers = true }
+"825B4E90" = { share_registers = true }
+"825B50F8" = { share_registers = true }
+"825B6200" = { share_registers = true }

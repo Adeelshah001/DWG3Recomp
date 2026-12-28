@@ -1,0 +1,94 @@
+--- a/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
+@@ -13,6 +13,7 @@
+ #pragma GCC diagnostic ignored "-Wunused-parameter"
+ 
+ #include <algorithm>
++#include <array>
+ #include <atomic>
+ #include <chrono>
+ #include <memory>
+@@ -873,7 +874,14 @@
+                                    mapped_u64 timeout_ptr, mapped_void wait_block_array_ptr) {
+   assert_true(wait_type <= 1);
+ 
+-  std::vector<object_ref<XObject>> objects;
++  constexpr uint32_t kStackCap = 64;
++  std::array<object_ref<XObject>, kStackCap> stack_objects;
++  std::vector<object_ref<XObject>> heap_objects;
++  object_ref<XObject>* obj_buf = stack_objects.data();
++  if (count > kStackCap) {
++    heap_objects.resize(count);
++    obj_buf = heap_objects.data();
++  }
+   for (uint32_t n = 0; n < count; n++) {
+     auto object_ptr = REX_KERNEL_MEMORY()->TranslateVirtual(objects_ptr[n]);
+     auto object_ref = XObject::GetNativeObject<XObject>(REX_KERNEL_STATE(), object_ptr);
+@@ -881,12 +889,12 @@
+       return X_STATUS_INVALID_PARAMETER;
+     }
+ 
+-    objects.push_back(std::move(object_ref));
++    obj_buf[n] = std::move(object_ref);
+   }
+ 
+   uint64_t timeout = timeout_ptr ? static_cast<uint64_t>(*timeout_ptr) : 0u;
+   X_STATUS result = XObject::WaitMultiple(
+-      uint32_t(objects.size()), reinterpret_cast<XObject**>(objects.data()), wait_type, wait_reason,
++      count, reinterpret_cast<XObject**>(obj_buf), wait_type, wait_reason,
+       processor_mode, alertable, timeout_ptr ? &timeout : nullptr);
+   if (alertable && result == X_STATUS_USER_APC) {
+     XThread::GetCurrentThread()->DeliverAPCs();
+@@ -899,17 +907,24 @@
+                                       uint64_t* timeout_ptr) {
+   assert_true(wait_type <= 1);
+ 
+-  std::vector<object_ref<XObject>> objects;
++  constexpr uint32_t kStackCap = 64;
++  std::array<object_ref<XObject>, kStackCap> stack_objects;
++  std::vector<object_ref<XObject>> heap_objects;
++  object_ref<XObject>* obj_buf = stack_objects.data();
++  if (count > kStackCap) {
++    heap_objects.resize(count);
++    obj_buf = heap_objects.data();
++  }
+   for (uint32_t n = 0; n < count; n++) {
+     uint32_t object_handle = handles[n];
+     auto object = REX_KERNEL_OBJECTS()->LookupObject<XObject>(object_handle);
+     if (!object) {
+       return X_STATUS_INVALID_PARAMETER;
+     }
+-    objects.push_back(std::move(object));
+-  }
+-
+-  auto result = XObject::WaitMultiple(count, reinterpret_cast<XObject**>(objects.data()), wait_type,
++    obj_buf[n] = std::move(object);
++  }
++
++  auto result = XObject::WaitMultiple(count, reinterpret_cast<XObject**>(obj_buf), wait_type,
+                                       6, wait_mode, alertable, timeout_ptr);
+   if (alertable && result == X_STATUS_USER_APC) {
+     XThread::GetCurrentThread()->DeliverAPCs();
+@@ -969,8 +984,20 @@
+   uint32_t pcr_addr = static_cast<uint32_t>(ctx->r13.u64);
+   const uint32_t self = rex::byte_swap(pcr_addr);
+   assert_true(lock->prcb_of_owner.value != self);  // self-deadlock detection
+-  while (!rex::thread::atomic_cas(0u, self, &lock->prcb_of_owner.value)) {
+-    rex::thread::MaybeYield();
++  uint32_t spins = 0;
++  while (true) {
++    if (__atomic_load_n(&lock->prcb_of_owner.value, __ATOMIC_RELAXED) == 0u &&
++        rex::thread::atomic_cas(0u, self, &lock->prcb_of_owner.value)) {
++      break;
++    }
++    if (++spins < 64) {
++#if (defined(__clang__) || defined(__GNUC__)) && (defined(__x86_64__) || defined(__i386__))
++      __builtin_ia32_pause();
++#endif
++    } else {
++      rex::thread::MaybeYield();
++      spins = 0;
++    }
+   }
+   return old_irql;
+ }

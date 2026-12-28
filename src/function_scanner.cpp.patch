@@ -1,0 +1,241 @@
+--- a/src/codegen/function_scanner.cpp
++++ b/src/codegen/function_scanner.cpp
+@@ -1315,6 +1315,9 @@
+                        scanAddr, static_cast<unsigned>(insn->D.RA), static_cast<int>(insn->D.d),
+                        expectedReg);
+       if (insn->D.RA == expectedReg) {
++        // Skip trivial zero/one guards (e.g. an early return-if-zero beqlr): they don't bound the table.
++        if (static_cast<uint16_t>(insn->D.d) <= 1)
++          continue;
+         result.maxEntries = static_cast<uint32_t>(insn->D.d) + 1;
+         result.indexReg = expectedReg;
+         result.found = true;
+@@ -1329,6 +1332,9 @@
+                        scanAddr, static_cast<unsigned>(insn->D.RA), static_cast<int>(insn->D.d),
+                        expectedReg);
+       if (insn->D.RA == expectedReg) {
++        // Skip trivial zero/one guards (see cmpli above).
++        if (static_cast<uint16_t>(insn->D.d) <= 1)
++          continue;
+         result.maxEntries = static_cast<uint32_t>(insn->D.d) + 1;
+         result.indexReg = expectedReg;
+         result.found = true;
+@@ -1364,7 +1370,8 @@
+ //=============================================================================
+ std::optional<JumpTable> detectJumpTable(DecodedBinary& decoded, uint32_t bctrAddr,
+                                          const CodeRegion& containingRegion, uint32_t funcStart,
+-                                         uint32_t funcEnd) {
++                                         uint32_t funcEnd,
++                                         const std::vector<CodeRegion>* allRegions) {
+   using namespace rex::codegen::ppc;
+ 
+   const int kMaxBackwardScan = static_cast<int>(REXCVAR_GET(backward_scan_limit));
+@@ -1395,6 +1402,12 @@
+   JumpTableType tableType = JumpTableType::kAbsolute;
+   uint8_t indexReg = 0xFF;       // Current reg being traced (0xFF = stop tracing)
+   uint8_t finalIndexReg = 0xFF;  // Last valid indexReg for scanForBounds/output
++  // lwzx index-vs-base resolution: EA = rA + rB, but this compiler sometimes puts
++  // the scaled index in rA and the table base in rB (opposite of the usual
++  // convention). Record both operands, the register holding the table base, and
++  // the source of any slwi that scales the rA operand; resolve after the scan.
++  uint8_t lwzxRA = 0xFF, lwzxRB = 0xFF, lwzxRATrace = 0xFF, tableAddrReg = 0xFF, lwzxUnscaled = 0xFF;
++  bool lwzxScaledInPlace = false;
+   int shiftAmount = 0;
+ 
+   // Backward scan from bctr
+@@ -1427,8 +1440,13 @@
+     if (foundMtctr && !foundLoad) {
+       // lwzx rD, rA, rB - indexed word load (ABSOLUTE table)
+       if (insn->opcode == Opcode::lwzx && insn->X.RT == ctrSourceReg) {
+-        // Table address is in rA, index scaled in rB
++        // Provisional: assume the usual convention (base in rA, index in rB).
++        // The post-scan resolution swaps in the other operand if rB turns out
++        // to be the register holding the table base.
+         tableType = JumpTableType::kAbsolute;
++        lwzxRA = insn->X.RA;
++        lwzxRATrace = insn->X.RA;
++        lwzxRB = insn->X.RB;
+         indexReg = insn->X.RB;
+         finalIndexReg = indexReg;
+         foundLoad = true;
+@@ -1507,7 +1525,7 @@
+     // DON'T trace back through extrwi/other rlwinm variants - those transform the value
+     // NOTE: SH must be > 0 for a real shift; SH=0 is just a move/no-op (clrlwi r,r,0)
+     // IMPORTANT: Stop tracing if another instruction writes to indexReg (breaks the chain)
+-    if (foundLoad && indexReg != 0xFF) {
++    if (foundLoad && (indexReg != 0xFF || lwzxRATrace != 0xFF)) {
+       // Check if this instruction writes to indexReg
+       bool writesToIndexReg = false;
+       uint8_t destReg = 0xFF;
+@@ -1537,7 +1555,7 @@
+         destReg = insn->XO.RT;
+       }
+ 
+-      if (destReg == indexReg) {
++      if (indexReg != 0xFF && destReg == indexReg) {
+         writesToIndexReg = true;
+ 
+         // Check for slwi pattern: if it matches, trace back; otherwise stop tracing
+@@ -1568,6 +1586,28 @@
+           indexReg = 0xFF;  // Mark as invalid to stop further tracing
+         }
+       }
++      if (lwzxRATrace != 0xFF && destReg == lwzxRATrace) {
++        // An slwi scaling the OTHER lwzx operand (index-in-rA idiom). Stop tracing
++        // lwzxRATrace on the first write in backward scan so later overwrites cannot mask it.
++        if (insn->opcode == Opcode::rlwinm) {
++          uint8_t sh = insn->M.SH;
++          uint8_t mb = insn->M.MB;
++          uint8_t me = insn->M.ME;
++          if (sh > 0 && mb == 0 && me == 31 - sh) {
++            if (insn->M.RS == insn->M.RA) {
++              // Scaled in place: no unscaled register survives at the bctr.
++              lwzxScaledInPlace = true;
++            } else {
++              lwzxUnscaled = insn->M.RS;
++            }
++            lwzxRATrace = 0xFF;
++          } else {
++            lwzxRATrace = 0xFF;
++          }
++        } else {
++          lwzxRATrace = 0xFF;
++        }
++      }
+     }
+ 
+     // Find lis/addi pairs for table and base addresses
+@@ -1588,6 +1628,10 @@
+             tableAddr =
+                 hasPendingTableLo ? combineHiLo(hi, pendingTableLo, pendingTableLoIsAddi) : hi;
+             hasPendingTableLo = false;
++            // First write wins: the addi/ori completing the address (seen earlier
++            // in this backward scan) writes the final base register; the lis RT
++            // may be only an intermediate (lis r10,hi / addi rBase,r10,lo).
++            if (tableAddrReg == 0xFF) tableAddrReg = insn->D.RT;
+             REXCODEGEN_TRACE("detectJumpTable: bctr=0x{:08X} set tableAddr=0x{:08X}", bctrAddr,
+                              tableAddr);
+           }
+@@ -1617,18 +1661,23 @@
+             if (hasPendingTableHi) {
+               tableAddr = combineHiLo(pendingTableHi, lo, isAddi);
+               hasPendingTableHi = false;
++              if (tableAddrReg == 0xFF) tableAddrReg = insn->D.RT;
+               REXCODEGEN_TRACE("detectJumpTable: bctr=0x{:08X} set tableAddr=0x{:08X} from pending",
+                                bctrAddr, tableAddr);
+             } else if (!hasPendingTableLo) {
+               pendingTableLo = lo;
+               pendingTableLoIsAddi = isAddi;
+               hasPendingTableLo = true;
++              // Remember the register this addi/ori writes: it holds the table
++              // base at the lwzx (used by the post-scan index resolution).
++              if (tableAddrReg == 0xFF) tableAddrReg = insn->D.RT;
+               REXCODEGEN_TRACE("detectJumpTable: bctr=0x{:08X} pending tableLo=0x{:04X}", bctrAddr,
+                                lo);
+             }
+           } else if ((tableAddr & 0xFFFF) == 0) {
+             // tableAddr has only high bits, add low bits
+             tableAddr = combineHiLo(tableAddr, lo, isAddi);
++            if (tableAddrReg == 0xFF) tableAddrReg = insn->D.RT;
+             REXCODEGEN_TRACE("detectJumpTable: bctr=0x{:08X} combined tableAddr=0x{:08X}", bctrAddr,
+                              tableAddr);
+           }
+@@ -1659,6 +1708,31 @@
+     }
+   }
+ 
++  // Resolve the lwzx switch key: EA = rA + rB. If the provisional index pick (rB)
++  // is the register holding the table base, the real index is the other operand.
++  // Compare finalIndexReg, not indexReg: the tracing stop (indexReg=0xFF) is
++  // itself the signal that rB is written by the table-base addi/ori, which is
++  // exactly when the swap applies. Unscale through a preceding slwi so the key
++  // is the entry index (the emitted cases are 0..N-1), not a byte offset.
++  // If tableAddrReg is unknown, keep the provisional pick.
++  if (lwzxRA != 0xFF && tableAddrReg != 0xFF && finalIndexReg == tableAddrReg) {
++    uint8_t resolved = (finalIndexReg == lwzxRA) ? lwzxRB : lwzxRA;
++    if (resolved == lwzxRA && lwzxUnscaled == 0xFF && lwzxScaledInPlace) {
++      // Index only exists scaled (in-place slwi): a switch on it would be wrong; fall back
++      // to indirect call.
++      REXCODEGEN_TRACE("detectJumpTable: bctr=0x{:08X} lwzx index scaled in place, no table",
++                       bctrAddr);
++      return std::nullopt;
++    }
++    if (lwzxUnscaled != 0xFF && resolved == lwzxRA)
++      resolved = lwzxUnscaled;
++    indexReg = resolved;
++    finalIndexReg = resolved;
++    REXCODEGEN_TRACE("detectJumpTable: bctr=0x{:08X} resolved switch key to r{} (tableAddrReg "
++                     "r{}, lwzx r{},{})",
++                     bctrAddr, resolved, tableAddrReg, lwzxRA, lwzxRB);
++  }
++
+   REXCODEGEN_TRACE(
+       "detectJumpTable: bctr=0x{:08X} scan complete: foundMtctr={} foundLoad={} tableAddr=0x{:08X} "
+       "baseAddr=0x{:08X}",
+@@ -1691,6 +1765,20 @@
+   REXCODEGEN_TRACE(
+       "detectJumpTable: bctr=0x{:08X} reading {} entries from table=0x{:08X} base=0x{:08X} type={}",
+       bctrAddr, entryCount, tableAddr, baseAddr, static_cast<int>(tableType));
++
++  // A target is valid when it lands in ANY code region: zero-word padding between adjacent
++  // functions splits regions, and dispatch tables routinely span those boundaries.
++  auto inAnyRegion = [&](uint32_t addr) {
++    if (containingRegion.contains(addr))
++      return true;
++    if (!allRegions)
++      return false;
++    for (const auto& region : *allRegions) {
++      if (region.contains(addr))
++        return true;
++    }
++    return false;
++  };
+ 
+   for (uint32_t i = 0; i < entryCount; i++) {
+     uint32_t target = 0;
+@@ -1745,8 +1833,12 @@
+     }
+ 
+     // Validate target is within code region - jump table targets help DEFINE function extent
+-    // Don't constrain by funcEnd since that's just PDATA which may not include out-of-line code
+-    if (target == 0 || !containingRegion.contains(target)) {
++    // Don't constrain by funcEnd since that's just PDATA which may not include out-of-line code.
++    // Check every code region, not just the containing one: single zero words between adjacent
++    // functions split code regions (phase_scan), so dispatch tables routinely span those
++    // padding boundaries; requiring the containing region truncated the table at the first
++    // such target (e.g. a 172-entry table cut to 3, fataling runtime dispatch on the rest).
++    if (target == 0 || !inAnyRegion(target)) {
+       // TODO(tomc): Figure out what this voodoo does on real hardware. Its a jump target that
+       // points to a null value..?
+       if (target != 0) {
+@@ -1769,8 +1861,8 @@
+       break;
+     }
+ 
+-    // Target must be >= function start (can't jump backward past entry point)
+-    if (target < funcStart) {
++    // Absolute lwzx function-pointer tables can target functions below funcStart.
++    if (tableType != JumpTableType::kAbsolute && target < funcStart) {
+       REXCODEGEN_TRACE(
+           "detectJumpTable: bctr=0x{:08X} entry[{}] target=0x{:08X} < funcStart=0x{:08X}", bctrAddr,
+           i, target, funcStart);
+@@ -1815,7 +1907,8 @@
+ BlockDiscoveryResult discoverBlocks(
+     DecodedBinary& decoded, uint32_t entryPoint, const CodeRegion& containingRegion,
+     const std::unordered_set<uint32_t>& knownFunctions, uint32_t pdataSize,
+-    const std::unordered_map<uint32_t, JumpTable>* manualSwitchTables) {
++    const std::unordered_map<uint32_t, JumpTable>* manualSwitchTables,
++    const std::vector<CodeRegion>* allRegions) {
+   BlockDiscoveryResult result;
+   std::unordered_set<uint32_t> visited;
+   std::unordered_set<uint32_t> blockStarts;
+@@ -1935,7 +2028,8 @@
+             }
+           }
+           if (!jt) {
+-            jt = detectJumpTable(decoded, addr, containingRegion, entryPoint, funcEnd);
++            jt = detectJumpTable(decoded, addr, containingRegion, entryPoint, funcEnd,
++                                 allRegions);
+           }
+           if (jt) {
+             REXCODEGEN_TRACE("discoverBlocks: detected jump table at bctr 0x{:08X} with {} targets",

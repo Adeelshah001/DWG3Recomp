@@ -1,0 +1,199 @@
+--- a/src/graphics/d3d12/texture_cache.cpp
++++ b/src/graphics/d3d12/texture_cache.cpp
+@@ -1,3 +1,9 @@
++#include "render_scale.h"
++#include "fractional_texture_load_bytecode.h"
++#include "fractional_msaa_bytecode.h"
++#include "fractional_depth_msaa_bytecode.h"
++#include "ui_atlas.h"
++#include "keyboard_art.h"
+ /**
+  ******************************************************************************
+  * Xenia : Xbox 360 Emulator Research Project                                 *
+@@ -18,6 +24,7 @@
+ #include <utility>
+ 
+ #include <rex/assert.h>
++#include <rex/cvar.h>
+ #include <rex/dbg.h>
+ #include <rex/graphics/d3d12/command_processor.h>
+ #include <rex/graphics/d3d12/shared_memory.h>
+@@ -33,6 +40,8 @@
+ #include <rex/ui/d3d12/d3d12_util.h>
+ 
+ namespace rex::graphics::d3d12 {
++#include "d3d12_ui_atlas.inc"
++#include "d3d12_fractional_texture.inc"
+ 
+ // Generated with `xb buildshaders`.
+ namespace shaders {
+@@ -368,12 +377,14 @@
+                                      uint32_t draw_resolution_scale_x,
+                                      uint32_t draw_resolution_scale_y,
+                                      D3D12CommandProcessor& command_processor,
+-                                     bool bindless_resources_used)
++                                     bool bindless_resources_used,uint32_t dwg2_scene_denominator)
+     : TextureCache(register_file, shared_memory, draw_resolution_scale_x, draw_resolution_scale_y),
+       command_processor_(command_processor),
+-      bindless_resources_used_(bindless_resources_used) {}
++      bindless_resources_used_(bindless_resources_used),
++      dwg2_scene_denominator_(dwg2_scene_denominator) {}
+ 
+ D3D12TextureCache::~D3D12TextureCache() {
++  if(dwg2_retained_watch_)shared_memory().UnregisterGlobalWatch(dwg2_retained_watch_);
+   // While the texture descriptor cache still exists (referenced by
+   // ~D3D12Texture), destroy all textures.
+   DestroyAllTextures(true);
+@@ -388,6 +399,8 @@
+ }
+ 
+ bool D3D12TextureCache::Initialize() {
++  if(dwg2_scene_denominator_!=1 &&
++     (dwg2_scene_denominator_!=2||draw_resolution_scale_x()!=3||draw_resolution_scale_y()!=3))return false;
+   const ui::d3d12::D3D12Provider& provider = command_processor_.GetD3D12Provider();
+   ID3D12Device* device = provider.GetDevice();
+ 
+@@ -642,10 +655,42 @@
+       provider.OffsetViewDescriptor(null_srv_descriptor_heap_start_,
+                                     uint32_t(NullSRVDescriptorIndex::kCube)));
+ 
++  if(dwg2_scene_denominator_==2)
++    dwg2_retained_watch_=shared_memory().RegisterGlobalWatch(Dwg2RetainedWatch,this);
++
++  dwg2_hud_correction_cached_ = Dwg2HudCorrection();
++
++  const bool auto_soft = !rex::cvar::HasNonDefaultValue("texture_cache_memory_limit_soft") ||
++                         REXCVAR_GET(texture_cache_memory_limit_soft) == 0;
++  const bool auto_hard = !rex::cvar::HasNonDefaultValue("texture_cache_memory_limit_hard") ||
++                         REXCVAR_GET(texture_cache_memory_limit_hard) == 0;
++  if (auto_soft || auto_hard) {
++    Microsoft::WRL::ComPtr<IDXGIFactory4> factory4;
++    if (provider.GetDXGIFactory() &&
++        SUCCEEDED(provider.GetDXGIFactory()->QueryInterface(IID_PPV_ARGS(&factory4)))) {
++      Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
++      if (SUCCEEDED(factory4->EnumAdapterByLuid(device->GetAdapterLuid(),
++                                                IID_PPV_ARGS(&adapter)))) {
++        DXGI_ADAPTER_DESC1 desc = {};
++        if (SUCCEEDED(adapter->GetDesc1(&desc))) {
++          const uint64_t vram_mb = uint64_t(desc.DedicatedVideoMemory) >> 20;
++          const uint32_t soft_mb = uint32_t(std::clamp<uint64_t>((vram_mb * 12) / 100, 256, 1024));
++          const uint32_t hard_mb = uint32_t(std::clamp<uint64_t>((vram_mb * 25) / 100, 512, 2048));
++          SetAutoMemoryLimitsMB(auto_soft ? soft_mb : 0, auto_hard ? hard_mb : 0);
++          REXGPU_INFO(
++              "D3D12TextureCache: Auto texture cache limits soft={} MB hard={} MB (VRAM={} MB)",
++              auto_soft ? soft_mb : uint32_t(REXCVAR_GET(texture_cache_memory_limit_soft)),
++              auto_hard ? hard_mb : uint32_t(REXCVAR_GET(texture_cache_memory_limit_hard)),
++              vram_mb);
++        }
++      }
++    }
++  }
+   return true;
+ }
+ 
+ void D3D12TextureCache::ClearCache() {
++  Dwg2InvalidateRetained(0,UINT32_MAX);Dwg2PruneRetained();
+   TextureCache::ClearCache();
+ 
+   // Clear texture descriptor cache.
+@@ -656,6 +701,7 @@
+ 
+ void D3D12TextureCache::BeginSubmission(uint64_t new_submission_index) {
+   TextureCache::BeginSubmission(new_submission_index);
++  if(dwg2_scene_denominator_==2)Dwg2PruneRetained();
+ 
+   // ExecuteCommandLists is a full UAV and aliasing barrier.
+   if (IsDrawResolutionScaled()) {
+@@ -674,6 +720,7 @@
+ void D3D12TextureCache::BeginFrame() {
+   TextureCache::BeginFrame();
+ 
++  dwg2_hud_correction_cached_ = Dwg2HudCorrection();
+   std::memset(unsupported_format_features_used_, 0, sizeof(unsupported_format_features_used_));
+ }
+ 
+@@ -744,6 +791,7 @@
+     }
+     D3D12Texture* binding_texture = static_cast<D3D12Texture*>(binding->texture);
+     if (binding_texture != nullptr) {
++      Dwg2ApplyAtlas(*binding_texture);
+       // Will be referenced by the command list, so mark as used.
+       binding_texture->MarkAsUsed();
+       command_processor_.PushTransitionBarrier(
+@@ -987,7 +1035,46 @@
+     parameters.mip_linear = mip_filter == xenos::TextureFilter::kLinear;
+   }
+   parameters.mip_base_map = mip_base_map;
+-
++  // Atlas-only point sampling prevents neighboring sprite/alpha texels from
++  // bleeding across UV boundaries at higher internal scales. World textures
++  // retain their original filtering. Native 1x also retains original filtering.
++  const auto* active=GetValidTextureBinding(binding.fetch_constant);
++  const auto* atlas=active?static_cast<const D3D12Texture*>(active->texture):nullptr;
++  if(IsDrawResolutionScaled()&&dwg2_hud_correction_cached_&&atlas) {
++    if (atlas->dwg2_atlas_kind) {
++      parameters.mag_linear=parameters.min_linear=parameters.mip_linear=0;
++      parameters.aniso_filter=xenos::AnisoFilter::kDisabled;
++      parameters.mip_min_level=0;parameters.mip_base_map=1;
++      parameters.clamp_x=parameters.clamp_y=xenos::ClampMode::kClampToEdge;
++    } else {
++      const TextureKey key = atlas->key();
++      const auto depth_control = regs.Get<reg::RB_DEPTHCONTROL>();
++      const bool no_depth_stencil =
++          !depth_control.z_enable && !depth_control.z_write_enable && !depth_control.stencil_enable;
++      const bool ui_like_format =
++          key.format == xenos::TextureFormat::k_8_8_8_8 ||
++          key.format == xenos::TextureFormat::k_8_8_8_8_A ||
++          key.format == xenos::TextureFormat::k_8_8_8_8_AS_16_16_16_16 ||
++          key.format == xenos::TextureFormat::k_DXT1 ||
++          key.format == xenos::TextureFormat::k_DXT1_AS_16_16_16_16 ||
++          key.format == xenos::TextureFormat::k_DXT2_3 ||
++          key.format == xenos::TextureFormat::k_DXT2_3_AS_16_16_16_16 ||
++          key.format == xenos::TextureFormat::k_DXT4_5 ||
++          key.format == xenos::TextureFormat::k_DXT4_5_AS_16_16_16_16 ||
++          key.format == xenos::TextureFormat::k_4_4_4_4 ||
++          key.format == xenos::TextureFormat::k_1_5_5_5 ||
++          key.format == xenos::TextureFormat::k_8 ||
++          key.format == xenos::TextureFormat::k_8_A;
++      if (no_depth_stencil && !key.scaled_resolve && !key.mip_max_level &&
++          key.dimension == xenos::DataDimension::k2DOrStacked &&
++          key.GetDepthOrArraySize() == 1 && ui_like_format) {
++        parameters.mag_linear = parameters.min_linear = parameters.mip_linear = 0;
++        parameters.aniso_filter = xenos::AnisoFilter::kDisabled;
++        parameters.mip_min_level = 0;
++        parameters.mip_base_map = 1;
++      }
++    }
++  }
+   return parameters;
+ }
+ 
+@@ -1517,6 +1604,8 @@
+ }
+ 
+ std::unique_ptr<TextureCache::Texture> D3D12TextureCache::CreateTexture(TextureKey key) {
++  if(dwg2_scene_denominator_!=1&&key.scaled_resolve&&
++     ((key.format!=xenos::TextureFormat::k_8_8_8_8&&key.format!=xenos::TextureFormat::k_24_8)||key.dimension!=xenos::DataDimension::k2DOrStacked||key.GetDepthOrArraySize()!=1||key.mip_max_level))return nullptr;
+   D3D12_RESOURCE_DESC desc;
+   desc.Format = GetDXGIResourceFormat(key);
+   if (desc.Format == DXGI_FORMAT_UNKNOWN) {
+@@ -1533,8 +1622,8 @@
+   desc.Width = key.GetWidth();
+   desc.Height = key.GetHeight();
+   if (key.scaled_resolve) {
+-    desc.Width *= draw_resolution_scale_x();
+-    desc.Height *= draw_resolution_scale_y();
++    desc.Width = dwg2::RenderScale{draw_resolution_scale_x(),dwg2_scene_denominator_}.ResourceExtent(uint32_t(desc.Width));
++    desc.Height = dwg2::RenderScale{draw_resolution_scale_y(),dwg2_scene_denominator_}.ResourceExtent(desc.Height);
+   }
+   desc.DepthOrArraySize = key.GetDepthOrArraySize();
+   desc.MipLevels = key.mip_max_level + 1;
+@@ -1561,6 +1650,8 @@
+                                                               bool load_mips) {
+   D3D12Texture& d3d12_texture = static_cast<D3D12Texture&>(texture);
+   TextureKey texture_key = d3d12_texture.key();
++  if(dwg2_scene_denominator_!=1&&texture_key.scaled_resolve)
++    return load_base&&!load_mips&&Dwg2LoadPublishedRGBA8(d3d12_texture); // Exact owned RGBA8 surfaces only.
+ 
+   DeferredCommandList& command_list = command_processor_.GetDeferredCommandList();
+   ID3D12Device* device = command_processor_.GetD3D12Provider().GetDevice();

@@ -1,0 +1,28 @@
+# DWG3 runtime cvar configuration (loaded by the SDK cvar system from
+# exe_dir\dwg3.toml; flat keys map 1:1 to cvar names).
+# GPU emulation plugin: rexgpu-xenos.dll must sit next to the exe.
+gpu_plugin = "xenos"
+# Fallback before settings.ini [video] fullscreen overrides startup mode.
+fullscreen = false
+
+# Safe GPU performance defaults for 4K / high-scale play.
+# Base readback_memexport defaults true and overrides d3d12_readback_memexport=false.
+readback_memexport = false
+d3d12_readback_memexport = false
+# Use game's native filtering instead of forcing 4x AF globally at 4K.
+anisotropic_override = -1
+# Keep CPU-uploaded shared memory pages valid across frames (relies on VEH write-watch).
+clear_memory_page_state = false
+# Restore upstream Xenia defaults for EDRAM extent estimation and primitive cache threshold.
+execute_unclipped_draw_vs_on_cpu = true
+primitive_processor_cache_min_indices = 4096
+# Skip unfinished direct_host_resolve preflight (still falls through to DumpRenderTargets).
+direct_host_resolve = false
+# Avoid splitting frames into extra D3D12 command-list submissions at primary buffer end.
+d3d12_submit_on_primary_buffer_end = false
+# Texture cache soft/hard limits are auto-sized from GPU VRAM (set explicit MB here to override).
+
+# Optional GPU perf A/B knobs (may change visuals; keep disabled until tested):
+# occlusion_query_enable = false
+# gamma_render_target_as_unorm16 = false
+# render_target_path_d3d12 = "rtv"  # Intel Arc/Xe speed option

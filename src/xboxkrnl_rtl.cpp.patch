@@ -1,0 +1,23 @@
+--- a/src/kernel/xboxkrnl/xboxkrnl_rtl.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_rtl.cpp
+@@ -387,14 +387,18 @@
+     return;
+   }
+ 
+-  // Spin loop
++  // Spin loop (read-first + pause to avoid hammering lock-cmpxchg under contention)
+   while (spin_count--) {
+-    if (rex::thread::atomic_cas(-1, 0, &cs->lock_count)) {
++    if (__atomic_load_n(&cs->lock_count, __ATOMIC_RELAXED) == -1 &&
++        rex::thread::atomic_cas(-1, 0, &cs->lock_count)) {
+       // Acquired.
+       cs->owning_thread = cur_thread;
+       cs->recursion_count = 1;
+       return;
+     }
++#if (defined(__clang__) || defined(__GNUC__)) && (defined(__x86_64__) || defined(__i386__))
++    __builtin_ia32_pause();
++#endif
+   }
+ 
+   if (rex::thread::atomic_inc(&cs->lock_count) != 0) {

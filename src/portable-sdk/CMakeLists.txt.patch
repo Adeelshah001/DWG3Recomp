@@ -1,0 +1,45 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -131,7 +131,6 @@
+ # Global compile options
+ add_compile_options(
+     -fno-strict-aliasing
+-    -ffp-model=strict
+     $<$<CONFIG:DEBUG>:-g>
+     $<$<CONFIG:DEBUG>:-O0>
+     $<$<CONFIG:RELEASE>:-O3>
+@@ -240,6 +239,9 @@
+     list(APPEND CMAKE_MODULE_PATH "${REXGLUE_ROOT}/thirdparty/catch2/extras")
+ endif()
+ 
++# Enable AVX2/FMA/BMI2 (x86-64-v3) before thirdparty so xxHash and FFmpeg build with AVX2.
++add_compile_options(-march=x86-64-v3 -fno-math-errno)
++
+ # Third-party dependencies (vendored sources only)
+ add_subdirectory(thirdparty)
+ 
+@@ -250,6 +252,8 @@
+ )
+ 
+ include_directories(${REXGLUE_ROOT}/include)
++add_compile_options(-fms-extensions)
++add_compile_definitions(WINVER=0x0A00 _WIN32_WINNT=0x0A00 NTDDI_VERSION=0x0A000002)
+ 
+ add_subdirectory(src/core)
+ add_subdirectory(src/filesystem)
+@@ -296,3 +300,15 @@
+     set(REXGLUE_SHARE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/ui")
+     include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/rexglue_helpers.cmake)
+ endif()
++
++# DWG3 portable host integration
++target_link_libraries(rexruntime PRIVATE comctl32)
++set(DWG3_HOST_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/dwg3-host" CACHE PATH "DWG3 source root")
++add_executable(dwg3-generator "${DWG3_HOST_ROOT}/src/generator.cpp")
++target_link_libraries(dwg3-generator PRIVATE rexcodegen)
++
++target_link_options(rexruntime PRIVATE -Wl,--export-all-symbols)
++
++set_target_properties(rexruntime rexgpu-xenos PROPERTIES PREFIX "")
++
++target_sources(rexruntime PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/runtime-kernel-exports.def")

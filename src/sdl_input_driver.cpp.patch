@@ -1,0 +1,208 @@
+--- a/src/input/sdl/sdl_input_driver.cpp
++++ b/src/input/sdl/sdl_input_driver.cpp
+@@ -9,8 +9,12 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include "input_host.h"
++#include <algorithm>
+ #include <array>
++#include <atomic>
+ #include <filesystem>
++#include <vector>
+ 
+ #include <rex/assert.h>
+ #include <rex/chrono/clock.h>
+@@ -23,12 +27,72 @@
+ REXCVAR_DEFINE_STRING(hid_mappings_file, "gamecontrollerdb.txt", "Input",
+                       "Path to SDL gamecontroller mappings file");
+ 
++namespace rex::input {
++void MarkDevicesDirty();
++}  // namespace rex::input
++
+ namespace rex::input::sdl {
+ 
+ namespace {
+ 
+ // SDL clamps to SDL_MAX_RUMBLE_DURATION_MS, which is not a public constant.
+ constexpr uint32_t kRumbleDurationMs = 0xFFFF;
++constexpr uint64_t kControllerPumpMinIntervalMs = 4;
++
++struct CachedPadMeta {
++  SDL_Gamepad* sdl = nullptr;
++  unsigned long long id = 0;
++  int family = 2;
++  int style = dwg2::prompts::kXbox360;
++};
++
++// Protected by SDLInputDriver::controllers_mutex_.
++std::vector<CachedPadMeta> g_pad_meta;
++
++const CachedPadMeta& GetOrCachePadMetaLocked(SDL_Gamepad* pad) {
++  for (const auto& entry : g_pad_meta) {
++    if (entry.sdl == pad) {
++      return entry;
++    }
++  }
++  CachedPadMeta meta;
++  meta.sdl = pad;
++  meta.id = static_cast<unsigned long long>(SDL_GetGamepadID(pad));
++  meta.family = dwg2::input::Family(pad);
++  meta.style = dwg2::input::PromptStyle(pad);
++  if (SDL_GamepadConnected(pad)) {
++    Dwg2SeedConnectedController(meta.style);
++  }
++  g_pad_meta.push_back(meta);
++  return g_pad_meta.back();
++}
++
++void ErasePadMetaLocked(SDL_Gamepad* pad) {
++  g_pad_meta.erase(
++      std::remove_if(g_pad_meta.begin(), g_pad_meta.end(),
++                     [pad](const CachedPadMeta& e) { return e.sdl == pad; }),
++      g_pad_meta.end());
++}
++
++template <class Gamepad>
++void MapPadCachedLocked(SDL_Gamepad* device, Gamepad& out, HWND window, bool active) {
++  dwg2::input::Output result;
++  const auto& meta = GetOrCachePadMetaLocked(device);
++  if (SDL_GamepadConnected(device)) {
++    auto raw = dwg2::input::ReadPad(device);
++    bool held = false;
++    for (bool button : raw.buttons) held |= button;
++    for (float axis : raw.axes) held |= std::abs(axis) > 0.25f;
++    if (active) {
++      dwg2::input::ObservePromptDevice(meta.id, meta.style, raw);
++    }
++    if (!dwg2::input::Gate(meta.id, held) && active) {
++      result = dwg2::input::Map(dwg2::input::Get(meta.family), raw);
++    }
++  }
++  dwg2::input::Write(result, out);
++  dwg2::input::Shortcut(meta.id, result.fullscreen_level, window);
++}
+ 
+ }  // namespace
+ 
+@@ -112,6 +176,7 @@
+           }
+         }
+       }
++      rex::input::MarkDevicesDirty();
+       REXLOG_INFO("SDL input driver initialized successfully");
+     });
+   }
+@@ -124,10 +189,15 @@
+       attached_window_->app_context().CallInUIThreadSynchronous(
+           [this]() { attached_window_->app_context().ExecutePendingFunctionsFromUIThread(); });
+     }
+-    for (auto& controller : controllers_) {
+-      SDL_CloseGamepad(controller.sdl);
+-    }
+-    controllers_.clear();
++    {
++      std::lock_guard<std::mutex> guard(controllers_mutex_);
++      for (auto& controller : controllers_) {
++        ErasePadMetaLocked(controller.sdl);
++        SDL_CloseGamepad(controller.sdl);
++      }
++      controllers_.clear();
++      g_pad_meta.clear();
++    }
+     if (SDL_Gamepad_initialized_) {
+       SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+       SDL_Gamepad_initialized_ = false;
+@@ -216,7 +286,11 @@
+     controller->state_changed = false;
+   }
+   std::memcpy(out_state, &controller->state, sizeof(*out_state));
+-  if (!is_active) {
++  HWND hwnd = attached_window_ ? static_cast<HWND>(attached_window_->GetNativeWindowHandle())
++                               : nullptr;
++  MapPadCachedLocked(controller->sdl, out_state->gamepad, hwnd, is_active);
++  out_state->packet_number += dwg2::input::generation.load();
++  if (!is_active || dwg2::recomp_menu::IsOpen()) {
+     // Simulate an "untouched" controller. When we become active again the
+     // pressed buttons aren't lost and will be visible again.
+     std::memset(&out_state->gamepad, 0, sizeof(out_state->gamepad));
+@@ -298,7 +372,7 @@
+       rex::ui::VirtualKey::kXInputPadRThumbDownLeft,
+   };
+ 
+-  auto is_active = this->is_active();
++  auto is_active = this->is_active() && !dwg2::input::editing.load() && !dwg2::recomp_menu::IsOpen();
+ 
+   if (is_active) {
+     QueueControllerUpdate();
+@@ -314,11 +388,16 @@
+   // If input is not active (e.g. due to a dialog overlay), force buttons to
+   // "unpressed". The algorithm will automatically send UP events when
+   // 'is_active()' goes low and DOWN events when it goes high again.
++  auto mapped_pad=controller->state.gamepad;
++  HWND hwnd = attached_window_ ? static_cast<HWND>(attached_window_->GetNativeWindowHandle())
++                               : nullptr;
++  MapPadCachedLocked(controller->sdl, mapped_pad, hwnd, is_active);
+   const uint64_t curr_butts =
+-      is_active ? (static_cast<uint64_t>(static_cast<uint16_t>(controller->state.gamepad.buttons)) |
+-                   AnalogToKeyfield(controller->state.gamepad))
++      is_active ? (static_cast<uint64_t>(static_cast<uint16_t>(mapped_pad.buttons)) |
++                   AnalogToKeyfield(mapped_pad))
+                 : uint64_t(0);
+   KeystrokeState& last = controller->keystroke;
++  if(!is_active)last.repeat_state=RepeatState::Idle;
+ 
+   // Handle repeating
+   auto guest_now = rex::chrono::Clock::QueryGuestUptimeMillis();
+@@ -403,8 +482,13 @@
+   // Buffer only - no controllers_mutex_ acquisition here.
+   // This breaks the lock ordering inversion between controllers_mutex_ and
+   // SDL's internal joystick lock that caused deadlocks.
+-  std::lock_guard<std::mutex> guard(event_queue_mutex_);
+-  pending_events_.push_back(event);
++  {
++    std::lock_guard<std::mutex> guard(event_queue_mutex_);
++    pending_events_.push_back(event);
++  }
++  if (event.type == SDL_EVENT_GAMEPAD_ADDED || event.type == SDL_EVENT_GAMEPAD_REMOVED) {
++    rex::input::MarkDevicesDirty();
++  }
+ }
+ 
+ std::unique_lock<std::mutex> SDLInputDriver::DrainAndLock() {
+@@ -466,6 +550,7 @@
+   state.state_changed = true;  // XInput starts with packet_number = 1
+   UpdateXCapabilities(state);
+   controllers_.push_back(state);
++  GetOrCachePadMetaLocked(controller);
+ 
+   const int ordinal = static_cast<int>(controllers_.size()) - 1;
+   SDL_SetGamepadPlayerIndex(controller, ordinal);
+@@ -480,6 +565,7 @@
+     REXLOG_WARN("SDL OnControllerDeviceRemoved: Ignored. Unknown device.");
+     return;
+   }
++  ErasePadMetaLocked(controllers_.at(*idx).sdl);
+   SDL_CloseGamepad(controllers_.at(*idx).sdl);
+   controllers_.erase(controllers_.begin() + static_cast<ptrdiff_t>(*idx));
+ 
+@@ -669,6 +755,18 @@
+ }
+ 
+ void SDLInputDriver::QueueControllerUpdate() {
++  if (!attached_window_) {
++    return;
++  }
++  static std::atomic<uint64_t> last_pump_ms{0};
++  const uint64_t now_ms = rex::chrono::Clock::QueryHostUptimeMillis();
++  uint64_t prev_ms = last_pump_ms.load(std::memory_order_relaxed);
++  if (now_ms >= prev_ms && (now_ms - prev_ms) < kControllerPumpMinIntervalMs) {
++    return;
++  }
++  if (!last_pump_ms.compare_exchange_strong(prev_ms, now_ms, std::memory_order_relaxed)) {
++    return;
++  }
+   // Pump SDL events to ensure controller state is up to date.
+   bool is_queued = false;
+   sdl_pumpevents_queued_.compare_exchange_strong(is_queued, true);

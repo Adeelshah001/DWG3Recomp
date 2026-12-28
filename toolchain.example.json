@@ -1,0 +1,7 @@
+{
+  "clang": "C:\\dwg3\\llvm-mingw\\bin\\clang++.exe",
+  "sdk_source": "C:\\dwg3\\sdk-patched",
+  "sdk_build": "C:\\dwg3\\sdk-build",
+  "generator": "C:\\dwg3\\sdk-patched\\out\\win-amd64\\dwg3-generator.exe",
+  "work": "C:\\dwg3\\work"
+}

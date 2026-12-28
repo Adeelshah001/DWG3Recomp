@@ -39,6 +39,20 @@ No game files are included. No separate developer tools or SDK installation is r
 
 Save through the game's menus before quitting or restarting. Saves (`user-data`) and settings (`settings.ini`) stay in your local installation and are preserved across updates. `DWG3R.exe` automatically checks GitHub for newer releases on launch.
 
+## Building from source
+
+The launcher, host layer, build scripts, and SDK patches live in this repository. **No game content is included and none is ever needed in a checkout:** the title executable is generated locally on the machine that owns a supported ISO.
+
+- [BUILDING.md](BUILDING.md) — prerequisites, pinned ReXGlue SDK, and the three build paths (launcher only, local runtime, portable preparation capsule).
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — how codegen, host hooks, the preparation cache, and the updater fit together.
+- [AGENTS.md](AGENTS.md) — repository invariants and verification commands for AI coding assistants.
+
+Keep your own legally obtained ISO outside Git. Never commit game data, generated title code, compiled objects, caches, saves, or logs.
+
+## Contributing
+
+Bug reports, fixes, and improvements are welcome. Keep all game content and generated files out of Git, preserve existing player saves and settings, verify your changes with the checks in [AGENTS.md](AGENTS.md), and state clearly what you tested on real hardware.
+
 ## License
 
 This project's own source — the host layer, launcher, scripts, and SDK patches — is licensed under the **GNU General Public License v3.0**; see [LICENSE](LICENSE).

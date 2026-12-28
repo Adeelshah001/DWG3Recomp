@@ -1,0 +1,30 @@
+--- a/src/core/threading_win.cpp
++++ b/src/core/threading_win.cpp
+@@ -181,16 +181,22 @@
+ std::pair<WaitResult, size_t> WaitMultiple(WaitHandle* wait_handles[], size_t wait_handle_count,
+                                            bool wait_all, bool is_alertable,
+                                            std::chrono::milliseconds timeout) {
+-  std::vector<HANDLE> handles(wait_handle_count);
++  HANDLE stack_handles[MAXIMUM_WAIT_OBJECTS];
++  std::vector<HANDLE> heap_handles;
++  HANDLE* handle_buf = stack_handles;
++  if (wait_handle_count > MAXIMUM_WAIT_OBJECTS) {
++    heap_handles.resize(wait_handle_count);
++    handle_buf = heap_handles.data();
++  }
+   for (size_t i = 0; i < wait_handle_count; ++i) {
+-    handles[i] = wait_handles[i]->native_handle();
++    handle_buf[i] = wait_handles[i]->native_handle();
+   }
+   DWORD result =
+-      WaitForMultipleObjectsEx(DWORD(handles.size()), handles.data(), wait_all ? TRUE : FALSE,
++      WaitForMultipleObjectsEx(DWORD(wait_handle_count), handle_buf, wait_all ? TRUE : FALSE,
+                                DWORD(timeout.count()), is_alertable ? TRUE : FALSE);
+-  if (result >= WAIT_OBJECT_0 && result < WAIT_OBJECT_0 + handles.size()) {
++  if (result >= WAIT_OBJECT_0 && result < WAIT_OBJECT_0 + wait_handle_count) {
+     return std::pair<WaitResult, size_t>(WaitResult::kSuccess, result - WAIT_OBJECT_0);
+-  } else if (result >= WAIT_ABANDONED_0 && result < WAIT_ABANDONED_0 + handles.size()) {
++  } else if (result >= WAIT_ABANDONED_0 && result < WAIT_ABANDONED_0 + wait_handle_count) {
+     return std::pair<WaitResult, size_t>(WaitResult::kAbandoned, result - WAIT_ABANDONED_0);
+   }
+   switch (result) {

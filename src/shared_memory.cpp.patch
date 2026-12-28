@@ -1,0 +1,145 @@
+--- a/src/graphics/shared_memory.cpp
++++ b/src/graphics/shared_memory.cpp
+@@ -95,6 +95,7 @@
+   std::fill(system_page_flags_valid_.begin(), system_page_flags_valid_.end(), uint64_t(0));
+   std::fill(system_page_flags_valid_and_gpu_written_.begin(),
+             system_page_flags_valid_and_gpu_written_.end(), uint64_t(0));
++  invalidation_generation_.fetch_add(1, std::memory_order_release);
+ }
+ 
+ void SharedMemory::SetSystemPageBlocksValidWithGpuDataWritten() {
+@@ -103,6 +104,7 @@
+   // Pages that are valid only because the CPU uploaded them lose their valid
+   // bit here, so the next frame re-reads them from guest memory.
+   system_page_flags_valid_ = system_page_flags_valid_and_gpu_written_;
++  invalidation_generation_.fetch_add(1, std::memory_order_release);
+ }
+ 
+ void SharedMemory::ClearCache() {
+@@ -343,8 +345,15 @@
+   }
+ 
+   // Some texture or buffer is empty, for example - safe to draw in this case.
+-  std::vector<std::pair<uint32_t, uint32_t>> merged_ranges;
+-  merged_ranges.reserve(count);
++  constexpr size_t kStackRangeCapacity = 16;
++  std::pair<uint32_t, uint32_t> stack_ranges[kStackRangeCapacity];
++  std::vector<std::pair<uint32_t, uint32_t>> heap_ranges;
++  std::pair<uint32_t, uint32_t>* merged_ranges = stack_ranges;
++  if (count > kStackRangeCapacity) {
++    heap_ranges.resize(count);
++    merged_ranges = heap_ranges.data();
++  }
++  size_t merged_count = 0;
+   for (size_t i = 0; i < count; ++i) {
+     uint32_t start = ranges[i].first;
+     uint32_t length = ranges[i].second;
+@@ -354,37 +363,39 @@
+     if (start > kBufferSize || (kBufferSize - start) < length) {
+       return false;
+     }
+-    merged_ranges.emplace_back(start, length);
+-  }
+-  if (merged_ranges.empty()) {
++    merged_ranges[merged_count++] = std::make_pair(start, length);
++  }
++  if (!merged_count) {
+     return true;
+   }
+ 
+   SCOPE_profile_cpu_f("gpu");
+ 
+-  std::sort(merged_ranges.begin(), merged_ranges.end(),
+-            [](const std::pair<uint32_t, uint32_t>& a, const std::pair<uint32_t, uint32_t>& b) {
+-              return a.first < b.first;
+-            });
+-  size_t merged_write = 0;
+-  for (size_t i = 1; i < merged_ranges.size(); ++i) {
+-    std::pair<uint32_t, uint32_t>& range_previous = merged_ranges[merged_write];
+-    const std::pair<uint32_t, uint32_t>& range_current = merged_ranges[i];
+-    uint64_t previous_end = uint64_t(range_previous.first) + uint64_t(range_previous.second);
+-    uint64_t current_start = uint64_t(range_current.first);
+-    if (current_start <= previous_end) {
+-      uint64_t current_end = current_start + uint64_t(range_current.second);
+-      if (current_end > previous_end) {
+-        range_previous.second = uint32_t(current_end - uint64_t(range_previous.first));
+-      }
+-    } else {
+-      merged_ranges[++merged_write] = range_current;
+-    }
+-  }
+-  merged_ranges.resize(merged_write + 1);
+-
+-  for (const std::pair<uint32_t, uint32_t>& range : merged_ranges) {
+-    if (!EnsureHostGpuMemoryAllocated(range.first, range.second)) {
++  if (merged_count > 1) {
++    std::sort(merged_ranges, merged_ranges + merged_count,
++              [](const std::pair<uint32_t, uint32_t>& a, const std::pair<uint32_t, uint32_t>& b) {
++                return a.first < b.first;
++              });
++    size_t merged_write = 0;
++    for (size_t i = 1; i < merged_count; ++i) {
++      std::pair<uint32_t, uint32_t>& range_previous = merged_ranges[merged_write];
++      const std::pair<uint32_t, uint32_t>& range_current = merged_ranges[i];
++      uint64_t previous_end = uint64_t(range_previous.first) + uint64_t(range_previous.second);
++      uint64_t current_start = uint64_t(range_current.first);
++      if (current_start <= previous_end) {
++        uint64_t current_end = current_start + uint64_t(range_current.second);
++        if (current_end > previous_end) {
++          range_previous.second = uint32_t(current_end - uint64_t(range_previous.first));
++        }
++      } else {
++        merged_ranges[++merged_write] = range_current;
++      }
++    }
++    merged_count = merged_write + 1;
++  }
++
++  for (size_t r = 0; r < merged_count; ++r) {
++    if (!EnsureHostGpuMemoryAllocated(merged_ranges[r].first, merged_ranges[r].second)) {
+       return false;
+     }
+   }
+@@ -405,7 +416,8 @@
+   };
+   {
+     auto global_lock = global_critical_region_.Acquire();
+-    for (const std::pair<uint32_t, uint32_t>& range : merged_ranges) {
++    for (size_t r = 0; r < merged_count; ++r) {
++      const std::pair<uint32_t, uint32_t>& range = merged_ranges[r];
+       uint32_t page_first = range.first >> page_size_log2_;
+       uint32_t page_last = (range.first + range.second - 1) >> page_size_log2_;
+       uint32_t block_first = page_first >> 6;
+@@ -456,8 +468,7 @@
+   }
+ 
+   COUNT_profile_set("gpu/shared_memory/request_ranges_count", uint32_t(count));
+-  COUNT_profile_set("gpu/shared_memory/request_ranges_merged_count",
+-                    uint32_t(merged_ranges.size()));
++  COUNT_profile_set("gpu/shared_memory/request_ranges_merged_count", uint32_t(merged_count));
+   COUNT_profile_set("gpu/shared_memory/request_ranges_upload_count",
+                     uint32_t(upload_ranges_.size()));
+ 
+@@ -516,6 +527,7 @@
+     }
+   }
+ 
++  bool any_valid_invalidated = false;
+   for (uint32_t i = block_first; i <= block_last; ++i) {
+     uint64_t invalidate_bits = UINT64_MAX;
+     if (i == block_first) {
+@@ -524,8 +536,14 @@
+     if (i == block_last && (page_last & 63) != 63) {
+       invalidate_bits &= (uint64_t(1) << ((page_last & 63) + 1)) - 1;
+     }
++    if (system_page_flags_valid_[i] & invalidate_bits) {
++      any_valid_invalidated = true;
++    }
+     system_page_flags_valid_[i] &= ~invalidate_bits;
+     system_page_flags_valid_and_gpu_written_[i] &= ~invalidate_bits;
++  }
++  if (any_valid_invalidated) {
++    invalidation_generation_.fetch_add(1, std::memory_order_release);
+   }
+ 
+   FireWatches(page_first, page_last, false);

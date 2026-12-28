@@ -1,0 +1,37 @@
+--- a/src/graphics/command_processor.cpp
++++ b/src/graphics/command_processor.cpp
+@@ -1095,6 +1095,7 @@
+   mem_addr &= ~0x3;
+   reg_val = GpuSwap(reg_val, endianness);
+   memory::store(memory_->TranslatePhysical(mem_addr), reg_val);
++  memory_->InvalidatePhysicalMemoryRange(mem_addr & 0x1FFFFFFFu, sizeof(uint32_t));
+ 
+   return true;
+ }
+@@ -1102,6 +1103,7 @@
+ bool CommandProcessor::ExecutePacketType3_MEM_WRITE(memory::RingBuffer* reader, uint32_t packet,
+                                                     uint32_t count) {
+   uint32_t write_addr = reader->ReadAndSwap<uint32_t>();
++  const uint32_t start_addr = write_addr & ~0x3u;
+   for (uint32_t i = 0; i < count - 1; i++) {
+     uint32_t write_data = reader->ReadAndSwap<uint32_t>();
+ 
+@@ -1110,6 +1112,10 @@
+     write_data = GpuSwap(write_data, endianness);
+     memory::store(memory_->TranslatePhysical(addr), write_data);
+     write_addr += 4;
++  }
++  if (count > 1) {
++    memory_->InvalidatePhysicalMemoryRange(start_addr & 0x1FFFFFFFu,
++                                           (count - 1) * uint32_t(sizeof(uint32_t)));
+   }
+ 
+   return true;
+@@ -1170,6 +1176,7 @@
+       write_reg_addr &= ~0x3;
+       write_data = GpuSwap(write_data, endianness);
+       memory::store(memory_->TranslatePhysical(write_reg_addr), write_data);
++      memory_->InvalidatePhysicalMemoryRange(write_reg_addr & 0x1FFFFFFFu, sizeof(uint32_t));
+     } else {
+       // Register.
+       WriteRegister(write_reg_addr, write_data);

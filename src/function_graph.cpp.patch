@@ -1,0 +1,354 @@
+--- a/src/codegen/function_graph.cpp
++++ b/src/codegen/function_graph.cpp
+@@ -25,6 +25,7 @@
+ #include <rex/codegen/function_scanner.h>
+ #include <rex/logging.h>
+ #include <rex/memory/utils.h>
++#include <rex/system/export_resolver.h>
+ 
+ #include "codegen_logging.h"
+ 
+@@ -368,7 +369,7 @@
+ 
+     emit_println(out, "// STUB: Function at 0x{:08X} has no discovered code blocks", base());
+     emit_println(out, "DEFINE_REX_FUNC({}) {{", name);
+-    emit_println(out, "\tREX_FUNC_PROLOGUE();");
++    emit_println(out, "\tREX_FUNC_PROLOGUE(); DWG2_PAUSE_POINT();");
+     emit_println(out, "}}\n");
+     return out;
+   }
+@@ -384,7 +385,9 @@
+ 
+   // --- First pass: collect labels from all blocks ---
+   std::unordered_set<size_t> labels;
++  std::unordered_set<size_t> backwardTargets;
+   labels.reserve(64);
++  bool hasCallOrTailOrIndirect = false;
+ 
+   for (const auto& block : blocks()) {
+     auto* blockData = reinterpret_cast<const uint32_t*>(ctx.binary.translate(block.base));
+@@ -394,24 +397,57 @@
+     for (size_t addr = block.base; addr < block.end(); addr += 4) {
+       const uint32_t instruction =
+           load_and_swap<uint32_t>((const uint8_t*)blockData + addr - block.base);
+-      if (!PPC_BL(instruction)) {
+-        const size_t op = PPC_OP(instruction);
+-        if (op == PPC_OP_B)
+-          labels.emplace(addr + PPC_BI(instruction));
+-        else if (op == PPC_OP_BC)
+-          labels.emplace(addr + PPC_BD(instruction));
++      const size_t op = PPC_OP(instruction);
++      if (PPC_BL(instruction)) {
++        hasCallOrTailOrIndirect = true;
++      } else {
++        if (op == PPC_OP_B) {
++          const size_t target = PPC_BA(instruction)
++              ? static_cast<size_t>(static_cast<uint32_t>(PPC_BI(instruction)))
++              : (addr + PPC_BI(instruction));
++          labels.emplace(target);
++          if (target <= addr)
++            backwardTargets.emplace(target);
++          if (ctx.graph.classifyTarget(static_cast<uint32_t>(target),
++                                       static_cast<uint32_t>(addr), false) !=
++              TargetKind::InternalLabel) {
++            hasCallOrTailOrIndirect = true;
++          }
++        } else if (op == PPC_OP_BC) {
++          const size_t target = PPC_BA(instruction)
++              ? static_cast<size_t>(static_cast<uint32_t>(PPC_BD(instruction)))
++              : (addr + PPC_BD(instruction));
++          labels.emplace(target);
++          if (target <= addr)
++            backwardTargets.emplace(target);
++          if (ctx.graph.classifyTarget(static_cast<uint32_t>(target),
++                                       static_cast<uint32_t>(addr), false) !=
++              TargetKind::InternalLabel) {
++            hasCallOrTailOrIndirect = true;
++          }
++        } else if (op == 19) {
++          const uint32_t xo = (instruction >> 1) & 1023;
++          // bcctr/bctr/bctrl (xo==528) or blrl (xo==16 with LK=1) can transfer outside function.
++          if (xo == 528 || (xo == 16 && (instruction & 1))) {
++            hasCallOrTailOrIndirect = true;
++          }
++        }
+       }
+ 
+       // Labels from config switch tables
+       auto stIt = ctx.config.switchTables.find(static_cast<uint32_t>(addr));
+       if (stIt != ctx.config.switchTables.end()) {
+-        for (auto label : stIt->second.targets)
++        for (auto label : stIt->second.targets) {
+           labels.emplace(label);
++          if (label <= addr)
++            backwardTargets.emplace(label);
++        }
+       }
+ 
+       // Labels and extern declarations from mid-asm hooks
+       auto hookIt = ctx.config.midAsmHooks.find(static_cast<uint32_t>(addr));
+       if (hookIt != ctx.config.midAsmHooks.end()) {
++        hasCallOrTailOrIndirect = true;
+         if (hookIt->second.returnOnFalse || hookIt->second.returnOnTrue ||
+             hookIt->second.jumpAddressOnFalse != 0 || hookIt->second.jumpAddressOnTrue != 0) {
+           emit_print(out, "extern bool ");
+@@ -451,12 +487,21 @@
+ 
+         emit_println(out, ");\n");
+ 
+-        if (hookIt->second.jumpAddress != 0)
++        if (hookIt->second.jumpAddress != 0) {
+           labels.emplace(hookIt->second.jumpAddress);
+-        if (hookIt->second.jumpAddressOnTrue != 0)
++          if (hookIt->second.jumpAddress <= addr)
++            backwardTargets.emplace(hookIt->second.jumpAddress);
++        }
++        if (hookIt->second.jumpAddressOnTrue != 0) {
+           labels.emplace(hookIt->second.jumpAddressOnTrue);
+-        if (hookIt->second.jumpAddressOnFalse != 0)
++          if (hookIt->second.jumpAddressOnTrue <= addr)
++            backwardTargets.emplace(hookIt->second.jumpAddressOnTrue);
++        }
++        if (hookIt->second.jumpAddressOnFalse != 0) {
+           labels.emplace(hookIt->second.jumpAddressOnFalse);
++          if (hookIt->second.jumpAddressOnFalse <= addr)
++            backwardTargets.emplace(hookIt->second.jumpAddressOnFalse);
++        }
+       }
+     }
+   }
+@@ -465,6 +510,8 @@
+   for (const auto& jt : jumpTables()) {
+     for (auto label : jt.targets) {
+       labels.emplace(label);
++      if (label <= jt.bctrAddress)
++        backwardTargets.emplace(label);
+     }
+   }
+ 
+@@ -478,9 +525,32 @@
+     name = fmt::format("sub_{:08X}", base());
+   }
+ 
+-  // Function signature with weak/alias pattern
+-  emit_println(out, "DEFINE_REX_FUNC({}) {{", name);
+-  emit_println(out, "\tREX_FUNC_PROLOGUE();");
++  bool generateSeh = sehInfo && !sehInfo->scopes.empty() && ctx.config.generateExceptionHandlers;
++
++  // Keep weak+noinline+__imp__ alias for xstart and the 9 host-hooked functions
++  // in src/main.cpp; all other functions use strong definitions so -flto=thin
++  // can inline tiny leaf helpers across TUs.
++  const bool keepWeakHookable =
++      (base() == ctx.entryPoint) ||
++      (base() == 0x821289B8u || base() == 0x82128700u || base() == 0x8223C188u ||
++       base() == 0x824784B0u || base() == 0x82127ED0u || base() == 0x82197248u ||
++       base() == 0x822420B0u || base() == 0x82145FF8u || base() == 0x82256688u);
++
++  const bool isSaveRestHelper =
++      (name.rfind("__save", 0) == 0 || name.rfind("__rest", 0) == 0);
++  const bool skipEntryPause =
++      isSaveRestHelper || (!generateSeh && backwardTargets.empty() && !hasCallOrTailOrIndirect);
++
++  if (keepWeakHookable) {
++    emit_println(out, "DEFINE_REX_FUNC({}) {{", name);
++  } else {
++    emit_println(out, "DEFINE_REX_FUNC_DIRECT({}) {{", name);
++  }
++  if (skipEntryPause) {
++    emit_println(out, "\tREX_FUNC_PROLOGUE();");
++  } else {
++    emit_println(out, "\tREX_FUNC_PROLOGUE(); DWG2_PAUSE_POINT();");
++  }
+ 
+   // --- Second pass: emit instruction code ---
+   const JumpTable* activeJt = nullptr;
+@@ -488,6 +558,20 @@
+   CSRState csrState = CSRState::Unknown;
+   RecompilerLocalVariables localVariables;
+ 
++  // Forward-only label CSR tracking: if all incoming edges to a forward label
++  // agree on csrState, preserve it instead of forcing a redundant MXCSR check.
++  std::unordered_map<size_t, CSRState> forwardLabelCsr;
++  bool fallthroughReachable = true;
++  size_t prevBlockEnd = blocks().empty() ? 0 : blocks().front().base;
++  auto recordForwardCsr = [&](size_t target, size_t curAddr, CSRState state) {
++    if (target <= curAddr || backwardTargets.contains(target))
++      return;
++    auto [it, inserted] = forwardLabelCsr.emplace(target, state);
++    if (!inserted && it->second != state) {
++      it->second = CSRState::Unknown;
++    }
++  };
++
+   // Local map for late-detected jump tables (can't mutate const config)
+   std::unordered_map<uint32_t, JumpTable> lateJumpTables;
+ 
+@@ -500,10 +584,15 @@
+   for (const auto& block : blocks()) {
+     auto blockBase = block.base;
+     auto blockEnd = block.end();
++    if (blockBase != prevBlockEnd) {
++      fallthroughReachable = false;
++    }
+     auto* data = reinterpret_cast<const uint32_t*>(ctx.binary.translate(block.base));
+     if (!data) {
+       REXCODEGEN_WARN("Block 0x{:08X} in function 0x{:08X} has no mapped data - skipping",
+                       block.base, base());
++      prevBlockEnd = blockEnd;
++      fallthroughReachable = false;
+       continue;
+     }
+ 
+@@ -511,7 +600,20 @@
+       // Only emit each label once
+       if (labels.find(blockBase) != labels.end() && emittedLabels.insert(blockBase).second) {
+         emit_println(body, "loc_{:X}:", blockBase);
+-        csrState = CSRState::Unknown;
++        if (backwardTargets.contains(blockBase)) {
++          emit_println(body, "\tDWG2_PAUSE_POINT();");
++          csrState = CSRState::Unknown;
++        } else {
++          auto it = forwardLabelCsr.find(blockBase);
++          if (it != forwardLabelCsr.end()) {
++            csrState = (!fallthroughReachable || csrState == it->second)
++                           ? it->second
++                           : CSRState::Unknown;
++          } else {
++            csrState = CSRState::Unknown;
++          }
++        }
++        fallthroughReachable = true;
+       }
+ 
+       // Look up switch table for this address
+@@ -563,6 +665,8 @@
+               activeJt = &lateJumpTables.at(blockBase);
+               for (auto label : activeJt->targets) {
+                 labels.emplace(label);
++                if (label <= blockBase)
++                  backwardTargets.emplace(label);
+               }
+               REXCODEGEN_TRACE("Late-detected jump table at 0x{:08X} with {} entries", blockBase,
+                                activeJt->targets.size());
+@@ -592,6 +696,91 @@
+           allRecompiled = false;
+         }
+ 
++        // A guest host-call or indirect call may finish after Pause was requested.
++        // Internal direct bl targets already check DWG2_PAUSE_POINT() at entry.
++        // Skip redundant post-call pause after fast non-blocking kernel imports.
++        const uint32_t pause_instruction = load_and_swap<uint32_t>(data);
++        const uint32_t pause_primary = pause_instruction >> 26;
++        const uint32_t pause_xo = (pause_instruction >> 1) & 1023;
++        if (pause_instruction & 1) {
++          bool emit_post_call_pause = false;
++          if (pause_primary == 19 && (pause_xo == 16 || pause_xo == 528)) {
++            emit_post_call_pause = true;
++          } else if (pause_primary == 18 || pause_primary == 16) {
++            const uint32_t target = (pause_primary == 18)
++                ? (PPC_BA(pause_instruction) ? static_cast<uint32_t>(PPC_BI(pause_instruction))
++                                             : static_cast<uint32_t>(blockBase + PPC_BI(pause_instruction)))
++                : (PPC_BA(pause_instruction) ? static_cast<uint32_t>(PPC_BD(pause_instruction))
++                                             : static_cast<uint32_t>(blockBase + PPC_BD(pause_instruction)));
++            if (ctx.graph.classifyTarget(target, blockBase, true) == TargetKind::Import) {
++              emit_post_call_pause = true;
++              if (const auto* impFn = ctx.graph.getFunction(target)) {
++                std::string_view impName = impFn->name();
++                if (impName.rfind("__imp__", 0) == 0) {
++                  impName.remove_prefix(7);
++                }
++                auto atPos = impName.find('@');
++                if (atPos != std::string_view::npos && ctx.resolver) {
++                  std::string lib(impName.substr(0, atPos));
++                  uint16_t ord = static_cast<uint16_t>(
++                      std::stoul(std::string(impName.substr(atPos + 1))));
++                  auto* exp = ctx.resolver->GetExportByOrdinal(lib + ".xex", ord);
++                  if (!exp) exp = ctx.resolver->GetExportByOrdinal(lib, ord);
++                  if (exp) impName = exp->name;
++                }
++                if (impName == "RtlEnterCriticalSection" ||
++                    impName == "RtlLeaveCriticalSection" ||
++                    impName == "KeGetCurrentProcessType" ||
++                    impName == "KeTlsGetValue") {
++                  emit_post_call_pause = false;
++                }
++              }
++            }
++          }
++          if (emit_post_call_pause) {
++            emit_println(body, "\tDWG2_PAUSE_POINT();");
++          }
++        }
++
++        // Propagate CSR state across forward-only edges for label merging.
++        if (hookIt != ctx.config.midAsmHooks.end()) {
++          if (hookIt->second.jumpAddress != 0)
++            recordForwardCsr(hookIt->second.jumpAddress, blockBase, CSRState::Unknown);
++          if (hookIt->second.jumpAddressOnTrue != 0)
++            recordForwardCsr(hookIt->second.jumpAddressOnTrue, blockBase, CSRState::Unknown);
++          if (hookIt->second.jumpAddressOnFalse != 0)
++            recordForwardCsr(hookIt->second.jumpAddressOnFalse, blockBase, CSRState::Unknown);
++        }
++        if (pause_primary == 18) {
++          const size_t target = PPC_BA(pause_instruction)
++              ? static_cast<size_t>(static_cast<uint32_t>(PPC_BI(pause_instruction)))
++              : (blockBase + PPC_BI(pause_instruction));
++          if (pause_instruction & 1) {
++            recordForwardCsr(target, blockBase, CSRState::Unknown);
++            fallthroughReachable = true;
++          } else {
++            recordForwardCsr(target, blockBase, csrState);
++            fallthroughReachable = false;
++          }
++        } else if (pause_primary == 16) {
++          const size_t target = PPC_BA(pause_instruction)
++              ? static_cast<size_t>(static_cast<uint32_t>(PPC_BD(pause_instruction)))
++              : (blockBase + PPC_BD(pause_instruction));
++          recordForwardCsr(target, blockBase, (pause_instruction & 1) ? CSRState::Unknown : csrState);
++          fallthroughReachable = true;
++        } else if (activeJt) {
++          for (auto label : activeJt->targets) {
++            recordForwardCsr(label, blockBase, csrState);
++          }
++          fallthroughReachable = false;
++        } else if (pause_primary == 19 && !(pause_instruction & 1) &&
++                   (pause_xo == 16 || pause_xo == 528) &&
++                   (((pause_instruction >> 21) & 0x1F & 0x14) == 0x14)) {
++          fallthroughReachable = false;
++        } else {
++          fallthroughReachable = true;
++        }
++
+         // Check for mid-asm hook AFTER instruction
+         if (hookIt != ctx.config.midAsmHooks.end() && hookIt->second.afterInstruction) {
+           builderCtx.emit_mid_asm_hook();
+@@ -601,13 +790,19 @@
+       blockBase += 4;
+       ++data;
+     }
++    prevBlockEnd = blockEnd;
+   }
+ 
+   // --- Close function body (or SEH try block) ---
+-  bool generateSeh = sehInfo && !sehInfo->scopes.empty() && ctx.config.generateExceptionHandlers;
+   if (generateSeh) {
+     emit_println(body, "\t\t}} SEH_CATCH_ALL {{");
+     emit_println(body, "\t\t\tREXLOG_WARN(\"SEH exception caught in sub_{:08X}\");", base());
++
++    for (size_t i = 14; i < 32; ++i) {
++      if (localVariables.r[i]) {
++        emit_println(body, "\t\t\tctx.r{} = r{};", i, i);
++      }
++    }
+ 
+     if (sehInfo->frameSize > 0) {
+       emit_println(body, "\t\t\tctx.r12.s64 = ctx.r31.s64 + {};  // Establisher frame pointer",
+@@ -622,7 +817,7 @@
+       }
+     }
+ 
+-    if (sehInfo->restoreHelper != 0) {
++    if (sehInfo->restoreHelper != 0 && !ctx.config.nonVolatileRegistersAsLocalVariables) {
+       auto* restoreFn = ctx.graph.getFunction(sehInfo->restoreHelper);
+       if (restoreFn && !restoreFn->name().empty()) {
+         ctx.reference(restoreFn->name());

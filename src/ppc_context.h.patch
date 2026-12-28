@@ -1,0 +1,22 @@
+--- a/include/rex/ppc/context.h
++++ b/include/rex/ppc/context.h
+@@ -94,10 +94,15 @@
+   }
+ 
+   inline void compare(double left, double right) noexcept {
+-    un = __builtin_isnan(left) || __builtin_isnan(right);
+-    lt = !un && (left < right);
+-    gt = !un && (left > right);
+-    eq = !un && (left == right);
++    // IEEE-754 ordered comparisons evaluate false for any NaN operand,
++    // letting clang emit a single vucomisd + setcc instead of 3 FP compares.
++    const bool is_lt = left < right;
++    const bool is_gt = left > right;
++    const bool is_eq = left == right;
++    lt = is_lt;
++    gt = is_gt;
++    eq = is_eq;
++    un = !(is_lt | is_gt | is_eq);
+   }
+ 
+   inline void setFromMask(simde__m128 mask, int imm) noexcept {

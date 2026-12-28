@@ -1,0 +1,263 @@
+--- a/src/codegen/builders/memory.cpp
++++ b/src/codegen/builders/memory.cpp
+@@ -49,7 +49,7 @@
+ }
+ 
+ bool build_lbzu(BuilderContext& ctx) {
+-  emitLoadWithUpdate(ctx, "REX_LOAD_U8");
++  emitLoadWithUpdate(ctx, ctx.insn.operands[2] == 1 ? "REX_STK_LOAD_U8" : "REX_LOAD_U8");
+   return true;
+ }
+ 
+@@ -68,7 +68,8 @@
+ //=============================================================================
+ 
+ bool build_lha(BuilderContext& ctx) {
+-  emitSignExtendLoadDForm(ctx, "int16_t", "REX_LOAD_U16");
++  emitSignExtendLoadDForm(ctx, "int16_t",
++                          ctx.insn.operands[2] == 1 ? "REX_STK_LOAD_U16" : "REX_LOAD_U16");
+   return true;
+ }
+ 
+@@ -88,7 +89,7 @@
+ }
+ 
+ bool build_lhzu(BuilderContext& ctx) {
+-  emitLoadWithUpdate(ctx, "REX_LOAD_U16");
++  emitLoadWithUpdate(ctx, ctx.insn.operands[2] == 1 ? "REX_STK_LOAD_U16" : "REX_LOAD_U16");
+   return true;
+ }
+ 
+@@ -101,7 +102,8 @@
+   // Load Halfword Algebraic with Update: sign-extend then update rA
+   ctx.println("\t{} = {} + {}.u32;", ctx.ea(), static_cast<int32_t>(ctx.insn.operands[1]),
+               ctx.r(ctx.insn.operands[2]));
+-  ctx.println("\t{}.s64 = int16_t(REX_LOAD_U16({}));", ctx.r(ctx.insn.operands[0]), ctx.ea());
++  ctx.println("\t{}.s64 = int16_t({}({}));", ctx.r(ctx.insn.operands[0]),
++              ctx.insn.operands[2] == 1 ? "REX_STK_LOAD_U16" : "REX_LOAD_U16", ctx.ea());
+   ctx.println("\t{}.u32 = {};", ctx.r(ctx.insn.operands[2]), ctx.ea());
+   return true;
+ }
+@@ -130,7 +132,8 @@
+ //=============================================================================
+ 
+ bool build_lwa(BuilderContext& ctx) {
+-  emitSignExtendLoadDForm(ctx, "int32_t", "REX_LOAD_U32");
++  emitSignExtendLoadDForm(ctx, "int32_t",
++                          ctx.insn.operands[2] == 1 ? "REX_STK_LOAD_U32" : "REX_LOAD_U32");
+   return true;
+ }
+ 
+@@ -154,7 +157,7 @@
+ }
+ 
+ bool build_lwzu(BuilderContext& ctx) {
+-  emitLoadWithUpdate(ctx, "REX_LOAD_U32");
++  emitLoadWithUpdate(ctx, ctx.insn.operands[2] == 1 ? "REX_STK_LOAD_U32" : "REX_LOAD_U32");
+   return true;
+ }
+ 
+@@ -187,7 +190,7 @@
+ }
+ 
+ bool build_ldu(BuilderContext& ctx) {
+-  emitLoadWithUpdate(ctx, "REX_LOAD_U64");
++  emitLoadWithUpdate(ctx, ctx.insn.operands[2] == 1 ? "REX_STK_LOAD_U64" : "REX_LOAD_U64");
+   return true;
+ }
+ 
+@@ -220,8 +223,9 @@
+ //=============================================================================
+ 
+ bool build_lfd(BuilderContext& ctx) {
+-  ctx.emit_set_flush_mode(false);
+-  ctx.print("\t{}.u64 = REX_LOAD_U64(", ctx.f(ctx.insn.operands[0]));
++  // Pure 64-bit load: no FP arithmetic or denormal conversion, so no MXCSR flush toggle.
++  ctx.print("\t{}.u64 = {}(", ctx.f(ctx.insn.operands[0]),
++            ctx.insn.operands[2] == 1 ? "REX_STK_LOAD_U64" : "REX_LOAD_U64");
+   if (ctx.insn.operands[2] != 0)
+     ctx.print("{}.u32 + ", ctx.r(ctx.insn.operands[2]));
+   ctx.println("{});", static_cast<int32_t>(ctx.insn.operands[1]));
+@@ -229,7 +233,7 @@
+ }
+ 
+ bool build_lfdx(BuilderContext& ctx) {
+-  ctx.emit_set_flush_mode(false);
++  // Pure 64-bit load: no FP arithmetic or denormal conversion.
+   ctx.print("\t{}.u64 = REX_LOAD_U64(", ctx.f(ctx.insn.operands[0]));
+   if (ctx.insn.operands[1] != 0)
+     ctx.print("{}.u32 + ", ctx.r(ctx.insn.operands[1]));
+@@ -239,7 +243,8 @@
+ 
+ bool build_lfs(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+-  ctx.print("\t{}.u32 = REX_LOAD_U32(", ctx.temp());
++  ctx.print("\t{}.u32 = {}(", ctx.temp(),
++            ctx.insn.operands[2] == 1 ? "REX_STK_LOAD_U32" : "REX_LOAD_U32");
+   if (ctx.insn.operands[2] != 0)
+     ctx.print("{}.u32 + ", ctx.r(ctx.insn.operands[2]));
+   ctx.println("{});", static_cast<int32_t>(ctx.insn.operands[1]));
+@@ -258,18 +263,17 @@
+ }
+ 
+ bool build_lfdu(BuilderContext& ctx) {
+-  // Load Floating-point Double with Update
+-  ctx.emit_set_flush_mode(false);
++  // Load Floating-point Double with Update (pure 64-bit load)
+   ctx.println("\t{} = {} + {}.u32;", ctx.ea(), static_cast<int32_t>(ctx.insn.operands[1]),
+               ctx.r(ctx.insn.operands[2]));
+-  ctx.println("\t{}.u64 = REX_LOAD_U64({});", ctx.f(ctx.insn.operands[0]), ctx.ea());
++  ctx.println("\t{}.u64 = {}({});", ctx.f(ctx.insn.operands[0]),
++              ctx.insn.operands[2] == 1 ? "REX_STK_LOAD_U64" : "REX_LOAD_U64", ctx.ea());
+   ctx.println("\t{}.u32 = {};", ctx.r(ctx.insn.operands[2]), ctx.ea());
+   return true;
+ }
+ 
+ bool build_lfdux(BuilderContext& ctx) {
+-  // Load Floating-point Double with Update Indexed
+-  ctx.emit_set_flush_mode(false);
++  // Load Floating-point Double with Update Indexed (pure 64-bit load)
+   ctx.println("\t{} = {}.u32 + {}.u32;", ctx.ea(), ctx.r(ctx.insn.operands[1]),
+               ctx.r(ctx.insn.operands[2]));
+   ctx.println("\t{}.u64 = REX_LOAD_U64({});", ctx.f(ctx.insn.operands[0]), ctx.ea());
+@@ -282,7 +286,8 @@
+   ctx.emit_set_flush_mode(false);
+   ctx.println("\t{} = {} + {}.u32;", ctx.ea(), static_cast<int32_t>(ctx.insn.operands[1]),
+               ctx.r(ctx.insn.operands[2]));
+-  ctx.println("\t{}.u32 = REX_LOAD_U32({});", ctx.temp(), ctx.ea());
++  ctx.println("\t{}.u32 = {}({});", ctx.temp(),
++              ctx.insn.operands[2] == 1 ? "REX_STK_LOAD_U32" : "REX_LOAD_U32", ctx.ea());
+   ctx.println("\t{}.f64 = double({}.f32);", ctx.f(ctx.insn.operands[0]), ctx.temp());
+   ctx.println("\t{}.u32 = {};", ctx.r(ctx.insn.operands[2]), ctx.ea());
+   return true;
+@@ -309,7 +314,7 @@
+ }
+ 
+ bool build_stbu(BuilderContext& ctx) {
+-  emitStoreWithUpdate(ctx, "REX_STORE_U8", "u8");
++  emitStoreWithUpdate(ctx, ctx.insn.operands[2] == 1 ? "REX_STK_STORE_U8" : "REX_STORE_U8", "u8");
+   return true;
+ }
+ 
+@@ -347,7 +352,8 @@
+ }
+ 
+ bool build_sthu(BuilderContext& ctx) {
+-  emitStoreWithUpdate(ctx, "REX_STORE_U16", "u16");
++  emitStoreWithUpdate(ctx, ctx.insn.operands[2] == 1 ? "REX_STK_STORE_U16" : "REX_STORE_U16",
++                      "u16");
+   return true;
+ }
+ 
+@@ -366,7 +372,8 @@
+ }
+ 
+ bool build_stwu(BuilderContext& ctx) {
+-  emitStoreWithUpdate(ctx, "REX_STORE_U32", "u32");
++  emitStoreWithUpdate(ctx, ctx.insn.operands[2] == 1 ? "REX_STK_STORE_U32" : "REX_STORE_U32",
++                      "u32");
+   return true;
+ }
+ 
+@@ -389,8 +396,9 @@
+     ctx.println("\t{} = {}.u32 + {};", ctx.ea(), ctx.r(rA), offset);
+   else
+     ctx.println("\t{} = {};", ctx.ea(), offset);
++  const char* store_macro = (rA == 1) ? "REX_STK_STORE_U32" : "REX_STORE_U32";
+   for (uint32_t i = rS; i <= 31; ++i) {
+-    ctx.println("\tREX_STORE_U32({} + {}, {}.u32);", ctx.ea(), (i - rS) * 4, ctx.r(i));
++    ctx.println("\t{}({} + {}, {}.u32);", store_macro, ctx.ea(), (i - rS) * 4, ctx.r(i));
+   }
+   return true;
+ }
+@@ -428,7 +436,8 @@
+ }
+ 
+ bool build_stdu(BuilderContext& ctx) {
+-  emitStoreWithUpdate(ctx, "REX_STORE_U64", "u64");
++  emitStoreWithUpdate(ctx, ctx.insn.operands[2] == 1 ? "REX_STK_STORE_U64" : "REX_STORE_U64",
++                      "u64");
+   return true;
+ }
+ 
+@@ -447,8 +456,11 @@
+ //=============================================================================
+ 
+ bool build_stfd(BuilderContext& ctx) {
+-  ctx.emit_set_flush_mode(false);
+-  ctx.print("{}", ctx.mmio_check_d_form() ? "\tREX_MM_STORE_U64(" : "\tREX_STORE_U64(");
++  // Pure 64-bit store: no FP arithmetic or denormal conversion.
++  const char* macro = ctx.mmio_check_d_form()
++                          ? "\tREX_MM_STORE_U64("
++                          : (ctx.insn.operands[2] == 1 ? "\tREX_STK_STORE_U64(" : "\tREX_STORE_U64(");
++  ctx.print("{}", macro);
+   if (ctx.insn.operands[2] != 0)
+     ctx.print("{}.u32 + ", ctx.r(ctx.insn.operands[2]));
+   ctx.println("{}, {}.u64);", static_cast<int32_t>(ctx.insn.operands[1]),
+@@ -457,7 +469,7 @@
+ }
+ 
+ bool build_stfdx(BuilderContext& ctx) {
+-  ctx.emit_set_flush_mode(false);
++  // Pure 64-bit store: no FP arithmetic or denormal conversion.
+   ctx.print("{}", ctx.mmio_check_x_form() ? "\tREX_MM_STORE_U64(" : "\tREX_STORE_U64(");
+   if (ctx.insn.operands[1] != 0)
+     ctx.print("{}.u32 + ", ctx.r(ctx.insn.operands[1]));
+@@ -466,8 +478,7 @@
+ }
+ 
+ bool build_stfdux(BuilderContext& ctx) {
+-  // Store Floating-point Double with Update Indexed: EA = rA + rB; MEM(EA) = FRS; rA = EA
+-  ctx.emit_set_flush_mode(false);
++  // Store Floating-point Double with Update Indexed (pure 64-bit store)
+   ctx.println("\t{} = {}.u32 + {}.u32;", ctx.ea(), ctx.r(ctx.insn.operands[1]),
+               ctx.r(ctx.insn.operands[2]));
+   ctx.println("\tREX_STORE_U64({}, {}.u64);", ctx.ea(), ctx.f(ctx.insn.operands[0]));
+@@ -476,7 +487,7 @@
+ }
+ 
+ bool build_stfiwx(BuilderContext& ctx) {
+-  ctx.emit_set_flush_mode(false);
++  // Pure 32-bit integer word store from FPR low word.
+   ctx.print("{}", ctx.mmio_check_x_form() ? "\tREX_MM_STORE_U32(" : "\tREX_STORE_U32(");
+   if (ctx.insn.operands[1] != 0)
+     ctx.print("{}.u32 + ", ctx.r(ctx.insn.operands[1]));
+@@ -487,7 +498,10 @@
+ bool build_stfs(BuilderContext& ctx) {
+   ctx.emit_set_flush_mode(false);
+   ctx.println("\t{}.f32 = float({}.f64);", ctx.temp(), ctx.f(ctx.insn.operands[0]));
+-  ctx.print("{}", ctx.mmio_check_d_form() ? "\tREX_MM_STORE_U32(" : "\tREX_STORE_U32(");
++  const char* macro = ctx.mmio_check_d_form()
++                          ? "\tREX_MM_STORE_U32("
++                          : (ctx.insn.operands[2] == 1 ? "\tREX_STK_STORE_U32(" : "\tREX_STORE_U32(");
++  ctx.print("{}", macro);
+   if (ctx.insn.operands[2] != 0)
+     ctx.print("{}.u32 + ", ctx.r(ctx.insn.operands[2]));
+   ctx.println("{}, {}.u32);", static_cast<int32_t>(ctx.insn.operands[1]), ctx.temp());
+@@ -505,11 +519,12 @@
+ }
+ 
+ bool build_stfdu(BuilderContext& ctx) {
+-  // Store Floating-point Double with Update
+-  ctx.emit_set_flush_mode(false);
++  // Store Floating-point Double with Update (pure 64-bit store)
+   ctx.println("\t{} = {} + {}.u32;", ctx.ea(), static_cast<int32_t>(ctx.insn.operands[1]),
+               ctx.r(ctx.insn.operands[2]));
+-  ctx.println("\tREX_STORE_U64({}, {}.u64);", ctx.ea(), ctx.f(ctx.insn.operands[0]));
++  ctx.println("\t{}({}, {}.u64);",
++              ctx.insn.operands[2] == 1 ? "REX_STK_STORE_U64" : "REX_STORE_U64", ctx.ea(),
++              ctx.f(ctx.insn.operands[0]));
+   ctx.println("\t{}.u32 = {};", ctx.r(ctx.insn.operands[2]), ctx.ea());
+   return true;
+ }
+@@ -520,7 +535,9 @@
+   ctx.println("\t{} = {} + {}.u32;", ctx.ea(), static_cast<int32_t>(ctx.insn.operands[1]),
+               ctx.r(ctx.insn.operands[2]));
+   ctx.println("\t{}.f32 = float({}.f64);", ctx.temp(), ctx.f(ctx.insn.operands[0]));
+-  ctx.println("\tREX_STORE_U32({}, {}.u32);", ctx.ea(), ctx.temp());
++  ctx.println("\t{}({}, {}.u32);",
++              ctx.insn.operands[2] == 1 ? "REX_STK_STORE_U32" : "REX_STORE_U32", ctx.ea(),
++              ctx.temp());
+   ctx.println("\t{}.u32 = {};", ctx.r(ctx.insn.operands[2]), ctx.ea());
+   return true;
+ }

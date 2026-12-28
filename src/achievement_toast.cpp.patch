@@ -1,0 +1,66 @@
+--- a/src/ui/overlay/achievement_toast.cpp
++++ b/src/ui/overlay/achievement_toast.cpp
+@@ -13,20 +13,49 @@
+ 
+ #include <algorithm>
+ 
++#include <rex/runtime.h>
+ #include <rex/ui/immediate_drawer.h>
++#include <rex/ui/windowed_app_context.h>
+ 
+ namespace rex::ui {
+ 
+ AchievementToastDialog::AchievementToastDialog(ImGuiDrawer* drawer,
+                                                ImmediateDrawer* immediate_drawer,
+                                                rex::Runtime* runtime)
+-    : AchievementNotificationDialog(drawer), icon_cache_(immediate_drawer, runtime) {}
++    : AchievementNotificationDialog(drawer),
++      icon_cache_(immediate_drawer, runtime),
++      runtime_(runtime) {
++  // Detach while idle so Presenter isn't pinned to UI-thread VBlank painting.
++  if (imgui_drawer() && runtime_ && runtime_->app_context()) {
++    imgui_drawer()->RemoveDialog(this);
++  }
++}
+ 
+-AchievementToastDialog::~AchievementToastDialog() {}
++AchievementToastDialog::~AchievementToastDialog() {
++  alive_->store(false, std::memory_order_release);
++}
+ 
+ void AchievementToastDialog::Push(const rex::system::AchievementEvent& event) {
+-  std::lock_guard<std::mutex> lock(mutex_);
+-  queue_.push_back({event, std::chrono::steady_clock::now()});
++  {
++    std::lock_guard<std::mutex> lock(mutex_);
++    queue_.push_back({event, std::chrono::steady_clock::now()});
++  }
++  if (runtime_ && runtime_->app_context()) {
++    auto alive = alive_;
++    runtime_->app_context()->CallInUIThreadDeferred([this, alive]() {
++      if (!alive->load(std::memory_order_acquire) || !imgui_drawer()) {
++        return;
++      }
++      bool has_items = false;
++      {
++        std::lock_guard<std::mutex> lock(mutex_);
++        has_items = !queue_.empty();
++      }
++      if (has_items) {
++        imgui_drawer()->AddDialog(this);
++      }
++    });
++  }
+ }
+ 
+ void AchievementToastDialog::OnDraw(ImGuiIO& io) {
+@@ -48,6 +77,9 @@
+       }
+     }
+     if (queue_.empty()) {
++      if (imgui_drawer() && runtime_ && runtime_->app_context()) {
++        imgui_drawer()->RemoveDialog(this);
++      }
+       return;
+     }
+     toast = queue_.front();
